@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -337,6 +337,8 @@ pub struct FakeLauncher {
     pub own_profile: Mutex<Option<bool>>,
     /// How often the owner of the port was looked up.
     pub owner_checks: Mutex<usize>,
+    /// The browser's process has ended.
+    pub exited: AtomicBool,
 }
 
 impl Launcher for FakeLauncher {
@@ -376,7 +378,7 @@ impl Launcher for FakeLauncher {
     }
 
     fn alive(&self, pid: u32) -> bool {
-        pid == self.mock.starts.load(Ordering::SeqCst)
+        !self.exited.load(Ordering::SeqCst) && pid == self.mock.starts.load(Ordering::SeqCst)
     }
 }
 
@@ -412,6 +414,7 @@ pub async fn harness_with_profile_release(profile_release: Duration) -> Harness 
         kills: Mutex::default(),
         own_profile: Mutex::new(Some(true)),
         owner_checks: Mutex::default(),
+        exited: AtomicBool::default(),
     });
     let timeouts = Timeouts {
         start: Duration::from_secs(5),

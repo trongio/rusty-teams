@@ -3,8 +3,10 @@
 //! The Vulkan loader starts the driver of every chip, also of the one a hybrid laptop keeps
 //! powered down. Closing that driver at quit wakes the chip again, which takes over a second.
 //! So before GPUI loads Vulkan, the drivers of chips the app has no use for are named in
-//! `VK_LOADER_DRIVERS_DISABLE`. That is done only when the chip may sleep, has no screen, and the
-//! chip with the screen has a Vulkan driver of its own; any other computer keeps all its drivers.
+//! `VK_LOADER_DRIVERS_DISABLE`. That is done only when the chip sleeps at that moment, so nothing
+//! draws on it, has no screen, and a Vulkan driver for the chip with the screen is installed. Any
+//! other computer keeps all its drivers. Should that driver not support the chip after all, GPUI
+//! draws with OpenGL.
 //! Two chips of one vendor share a driver, so they are left alone too.
 //!
 //! The variable is for the app and its hidden browser only: links, files and agents the user opens
@@ -65,7 +67,8 @@ struct Chip {
     /// The firmware's primary chip, which the desktop starts on.
     primary: bool,
     has_screen: bool,
-    may_sleep: bool,
+    /// Powered down now. A chip that only may sleep can be the one the desktop draws on.
+    asleep: bool,
 }
 
 /// Call before any thread starts and before GPUI opens a window.
@@ -127,7 +130,7 @@ fn drivers_to_disable(chips: &[Chip], installed: &[String]) -> Option<String> {
         let all_sleep = chips
             .iter()
             .filter(|other| other.vendor == Some(vendor))
-            .all(|other| other.may_sleep && !other.has_screen);
+            .all(|other| other.asleep && !other.has_screen);
         if !all_sleep || used.contains(&vendor) {
             continue;
         }
@@ -174,13 +177,13 @@ fn chips(root: &Path) -> Vec<Chip> {
                 has_screen: names.iter().any(|name| {
                     name.starts_with(&output) && read(root.join(name).join("status")) == "connected"
                 }),
-                may_sleep: read(device.join("power/control")) == "auto",
+                asleep: read(device.join("power/runtime_status")) == "suspended",
             }
         })
         .collect()
 }
 
-/// Where the Vulkan loader looks for drivers.
+/// The system folders the Vulkan loader looks for drivers in.
 fn driver_folders() -> Vec<PathBuf> {
     let list = |name: &str, default: &str| {
         std::env::var(name)
@@ -214,12 +217,12 @@ fn installed_drivers(folders: &[PathBuf]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn chip(vendor: Vendor, primary: bool, has_screen: bool, may_sleep: bool) -> Chip {
+    fn chip(vendor: Vendor, primary: bool, has_screen: bool, asleep: bool) -> Chip {
         Chip {
             vendor: Some(vendor),
             primary,
             has_screen,
-            may_sleep,
+            asleep,
         }
     }
 
@@ -255,7 +258,7 @@ mod tests {
     fn other_computers_keep_all_drivers() {
         use Vendor::{Amd, Intel, Nvidia};
         let laptop = chip(Amd, true, true, false);
-        // One chip; a second one that never sleeps, or with a screen; two chips of one vendor.
+        // One chip; a second one that is awake, as when the desktop draws on it, or with a screen; two chips of one vendor.
         assert_eq!(disabled(std::slice::from_ref(&laptop)), None);
         for second in [
             chip(Nvidia, false, false, false),
@@ -299,11 +302,11 @@ mod tests {
         };
         write("card1/device/vendor", "0x10de\n");
         write("card1/device/boot_vga", "0\n");
-        write("card1/device/power/control", "auto\n");
+        write("card1/device/power/runtime_status", "suspended\n");
         write("card1-DP-1/status", "disconnected\n");
         write("card12/device/vendor", "0x1002\n");
         write("card12/device/boot_vga", "1\n");
-        write("card12/device/power/control", "on\n");
+        write("card12/device/power/runtime_status", "active\n");
         write("card12-eDP-1/status", "connected\n");
         write("renderD128/device/vendor", "0x10de\n");
         let mut found = chips(root.path());

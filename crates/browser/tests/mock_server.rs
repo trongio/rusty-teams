@@ -1,5 +1,6 @@
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use browser::{
@@ -247,28 +248,35 @@ async fn stop_closes_the_browser_over_cdp() {
     harness.browser.stop().await.unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn stop_waits_for_the_profile_lock_and_no_longer() {
-    let limit = Duration::from_secs(5);
+async fn stop_waits_for_the_browser_process_and_no_longer() {
+    let limit = Duration::from_secs(10);
     let harness = harness_with_profile_release(limit).await;
-    let profile = std::path::PathBuf::from(&harness.browser.config().profile);
-    std::fs::create_dir_all(&profile).unwrap();
-    let lock = profile.join("SingletonLock");
-    std::os::unix::fs::symlink("my-host-name-363277", &lock).unwrap();
     harness.browser.ensure_running().await.unwrap();
 
     let held = Duration::from_millis(300);
-    let release = lock.clone();
     let started = std::time::Instant::now();
+    let launcher = harness.launcher.clone();
     tokio::spawn(async move {
         tokio::time::sleep(held).await;
-        std::fs::remove_file(release).unwrap();
+        launcher.exited.store(true, Ordering::SeqCst);
     });
     harness.browser.stop().await.unwrap();
-    assert!(!lock.is_symlink());
+    assert!(harness.launcher.exited.load(Ordering::SeqCst));
     assert!(started.elapsed() >= held);
     assert!(started.elapsed() < limit);
+}
+
+#[tokio::test]
+async fn stop_waits_the_whole_time_when_the_process_is_unknown() {
+    let limit = Duration::from_millis(400);
+    let harness = harness_with_profile_release(limit).await;
+    harness.browser.ensure_running().await.unwrap();
+    *harness.launcher.own_profile.lock().unwrap() = None;
+    harness.launcher.exited.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    harness.browser.stop().await.unwrap();
+    assert!(started.elapsed() >= limit);
 }
 
 #[tokio::test]
