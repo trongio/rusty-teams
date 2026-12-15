@@ -1227,6 +1227,9 @@ auth:
     live_unavailable: Live updates unavailable
     last_synced: "Last synced %{time}"
     sign_in_page: "Sign-in page: %{host}"
+    device_code: "Sign-in required. Enter the code %{code} at %{page}"
+    device_code_action: "Copy code and open page"
+    device_code_expired: "The sign-in code is no longer valid"
   email_prompt:
     title: Sign in to Teams
     hint: Enter your email so the app can tell a work or school account from a personal one.

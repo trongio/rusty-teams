@@ -1375,6 +1375,7 @@ impl AppShell {
                 demo: state.mode.demo,
                 opening,
                 sign_in_host: state.sign_in_host.as_deref(),
+                sign_in_in_banner: state.personal_sign_in_waits(),
             });
             // Poll only when the progress bar is not already driving repaints
             // (idle/stopped bar or reduced motion); otherwise the sweep animation
@@ -1564,7 +1565,10 @@ impl Render for AppShell {
                     banner,
                     self.state.read(cx).rail_width(),
                     cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |state, _| {
+                        this.state.update(cx, |state, cx| {
+                            if state.continue_personal_sign_in(cx) {
+                                return;
+                            }
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
                             {
                                 let signing_in = matches!(
@@ -1576,9 +1580,6 @@ impl Render for AppShell {
                                     crate::browser_sign_in::BrowserSignInState::AwaitingSignIn
                                 );
                                 if signing_in {
-                                    if let Some(browser) = &state.browser {
-                                        browser.open_login_window(true);
-                                    }
                                     return;
                                 }
                             }

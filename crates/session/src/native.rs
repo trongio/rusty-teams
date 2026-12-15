@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::app::{App, is_on_origin};
+use crate::msal::TokenError;
 use crate::request::{ApiResponse, Method, Request};
 use crate::scope::Scope;
 use crate::session::Session;
@@ -53,6 +54,8 @@ pub(crate) struct NativeHttp {
     /// it share the failure instead of each running a full lookup in turn.
     failed: Mutex<HashMap<TokenKey, (Instant, bool)>>,
     max_bytes: u64,
+    /// Last MSAL error message, so the caller can produce a specific session::Error.
+    last_msal_error: Mutex<Option<String>>,
 }
 
 impl NativeHttp {
@@ -70,6 +73,7 @@ impl NativeHttp {
             lookups: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             max_bytes,
+            last_msal_error: Mutex::new(None),
         })
     }
 
@@ -78,6 +82,17 @@ impl NativeHttp {
             .lock()
             .expect("token lock")
             .remove(&TokenKey::of(scope));
+    }
+
+    /// Takes the last MSAL error message for the session-level short-circuit.
+    pub(crate) fn take_msal_error(&self) -> Option<String> {
+        self.last_msal_error.lock().ok()?.take()
+    }
+
+    fn set_msal_error(&self, error: &crate::msal::TokenError) {
+        if let Ok(mut slot) = self.last_msal_error.lock() {
+            *slot = Some(error.to_string());
+        }
     }
 
     /// The held token, if still usable. With `fresh_since`, only one a forced lookup got after
@@ -174,6 +189,33 @@ impl NativeHttp {
         scope: &Scope,
         force_refresh: bool,
     ) -> crate::error::Result<String> {
+        if let Some((client, credential)) = session.msal_parts() {
+            let tenant: Option<String> = session.tenant().map(str::to_owned);
+            let margin = session.config.refresh_margin;
+            let lookup = move || async move {
+                match client
+                    .access_token(scope, tenant.as_deref(), &credential)
+                    .await
+                {
+                    Ok(token) => Ok((app, token)),
+                    Err(TokenError::InteractionRequired(msg)) => {
+                        Err(crate::error::Error::LoginRequired(msg))
+                    }
+                    Err(error) => Err(crate::error::Error::NoFreshToken {
+                        scope: scope.to_string(),
+                        detail: format!(" (msal: {error:?})"),
+                    }),
+                }
+            };
+            let shared_failure = || crate::error::Error::NoFreshToken {
+                scope: scope.to_string(),
+                detail: " (the msal lookup just before failed)".into(),
+            };
+            let (_, token) = self
+                .single_flight(scope, force_refresh, margin, lookup, shared_failure)
+                .await?;
+            return Ok(token);
+        }
         let margin = session.config.refresh_margin;
         let lookup = move || async move {
             let value = session
@@ -222,12 +264,75 @@ impl NativeHttp {
             answers.extend(join_all(pending).await);
         }
         if answers.iter().any(|answer| answer.status == 401) {
+            if let Some(msal) = session.msal_client() {
+                msal.forget(scope, session.tenant());
+            }
             self.forget(scope);
         }
         Some(answers)
     }
 
     async fn token(
+        &self,
+        session: &Session,
+        scope: &Scope,
+        force_refresh: bool,
+    ) -> Option<(App, String)> {
+        if let Some(result) = self.token_via_msal(session, scope, force_refresh).await {
+            return Some(result);
+        }
+        self.token_via_page(session, scope, force_refresh).await
+    }
+
+    async fn token_via_msal(
+        &self,
+        session: &Session,
+        scope: &Scope,
+        force_refresh: bool,
+    ) -> Option<(App, String)> {
+        let (client, credential) = session.msal_parts()?;
+        let tenant: Option<String> = session.tenant().map(str::to_owned);
+        let margin = session.config.refresh_margin;
+        let lookup = move || async move {
+            let started = tokio::time::Instant::now();
+            match client
+                .access_token(scope, tenant.as_deref(), &credential)
+                .await
+            {
+                Ok(token) => {
+                    let how = if force_refresh {
+                        "msal token refreshed (forced) in"
+                    } else {
+                        "msal token in"
+                    };
+                    trace_token(&format!("{how} {} ms", started.elapsed().as_millis()));
+                    Ok((App::Teams, token))
+                }
+                Err(error) => {
+                    trace_token(&format!(
+                        "msal token failed after {} ms: {error:?}",
+                        started.elapsed().as_millis()
+                    ));
+                    Err(error)
+                }
+            }
+        };
+        match self
+            .single_flight(scope, force_refresh, margin, lookup, || {
+                TokenError::Retryable("the msal lookup just before failed".into())
+            })
+            .await
+        {
+            Ok(pair) if usable_until(&pair.1, margin).is_some() => Some(pair),
+            Ok(_) => None,
+            Err(error) => {
+                self.set_msal_error(&error);
+                None
+            }
+        }
+    }
+
+    async fn token_via_page(
         &self,
         session: &Session,
         scope: &Scope,

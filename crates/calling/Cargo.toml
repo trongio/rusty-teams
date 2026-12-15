@@ -65,8 +65,5 @@ windows-core = "0.62"
 [build-dependencies]
 flate2 = "1"
 
-[target.'cfg(windows)'.dev-dependencies]
-webview.workspace = true
-
 [dev-dependencies]
 tempfile.workspace = true

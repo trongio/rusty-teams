@@ -17,12 +17,6 @@ use crate::Arguments;
 use crate::app_state::{AppState, Mode};
 use crate::backend::{self, BackendEvent};
 
-#[cfg(windows)]
-const WEBVIEW_FOLDER: &str = "WebView2";
-#[cfg(windows)]
-const PERSONAL_WEBVIEW_FOLDER: &str = "WebView2-personal";
-#[cfg(windows)]
-const DEMO_WEBVIEW_FOLDER: &str = "rusty-teams-demo-WebView2";
 const STORE_OPEN_ATTEMPTS: u32 = 20;
 const STORE_OPEN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -35,33 +29,18 @@ pub struct AccountSession {
     /// The guest org the window showed when the app last ran; the home org is always loaded first.
     start_org: Option<app_base::orgs::Org>,
     database: Option<PathBuf>,
-    #[cfg(windows)]
-    os_sso: bool,
     presence: presence_link::Unregister,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    browser: Option<crate::linux_browser::BrowserHost>,
-    #[cfg(windows)]
-    task_dialog_host: Option<Arc<webview::WebViewTransport>>,
     events: Option<mpsc::UnboundedReceiver<BackendEvent>>,
 }
 
 /// The session's backend events on their way into the window's `AppState`.
 pub struct SessionEvents {
     receiver: mpsc::UnboundedReceiver<BackendEvent>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    browser: Option<crate::linux_browser::BrowserHost>,
-    /// A guest org's events: the sign-in browser follows the home org, and only opens the
-    /// guest org's own sign-in when Microsoft refuses it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    guest: bool,
 }
 
 impl AccountSession {
     /// Reads the account's context and orgs and opens its cache. Nothing connects yet.
     pub fn open(account: Account, arguments: &Arguments) -> AccountSession {
-        // Cold start (ADR 0031): if there is neither a persisted account context nor an existing
-        // Work browser profile (WebView2 folder on Windows, managed Chromium on Linux/macOS), ask
-        // for an email before opening any browser/backend.
         let mut needs_email_prompt = false;
         let account_context = if arguments.demo {
             AccountContext {
@@ -75,9 +54,6 @@ impl AccountSession {
         } else if arguments.personal {
             app_base::account_context::adopt_personal(&account, "")
         } else if arguments.endpoint.is_some() {
-            // `--endpoint` drives a browser the app does not manage, so there is no profile of
-            // ours to migrate from: assume work rather than ask for an email an upgrade cannot
-            // answer (ADR 0031).
             app_base::account_context::load_or_assume_work_for_external_endpoint(&account)
         } else {
             match app_base::account_context::load_or_detect_existing(&account) {
@@ -89,24 +65,6 @@ impl AccountSession {
             }
         };
         let context = account_context.context;
-        // A refused consumer token on the work path left the Windows account signed in the work
-        // profile. Start without OS single sign-on and drop that profile once, so Microsoft's
-        // account picker shows instead of the same silent sign-in (issue #350). The personal path
-        // keeps both: there the personal account is the point.
-        #[cfg(windows)]
-        let os_sso = arguments.demo
-            || context == TeamsContext::Personal
-            || !app_base::account_context::os_sso_refused(&account);
-        #[cfg(windows)]
-        if !arguments.demo
-            && arguments.database.is_none()
-            && arguments.endpoint.is_none()
-            && !os_sso
-            && context == TeamsContext::Work
-            && !app_base::account_context::os_sso_profile_dropped(&account)
-        {
-            drop_work_profile(&account);
-        }
         let mode = Mode {
             demo: arguments.demo,
             read_only: arguments.read_only,
@@ -115,13 +73,6 @@ impl AccountSession {
             needs_email_prompt,
             demo_downloads: true,
         };
-        #[cfg(windows)]
-        if arguments.demo {
-            crate::inline_video::configure(
-                std::env::temp_dir().join(&*account.scoped(DEMO_WEBVIEW_FOLDER)),
-                true,
-            );
-        }
         let mut orgs = if arguments.demo || context == TeamsContext::Personal {
             Orgs::default()
         } else {
@@ -157,59 +108,28 @@ impl AccountSession {
             orgs,
             start_org,
             database: arguments.database.clone(),
-            #[cfg(windows)]
-            os_sso,
             presence: presence_link::Unregister::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            browser: None,
-            #[cfg(windows)]
-            task_dialog_host: None,
             events: None,
         }
     }
 
-    /// Starts the sign-in browser and the backend. Not while the demo runs or the cold-start
-    /// email prompt is up: nothing is known yet about which path (work/personal) to even try
-    /// (ADR 0031).
+    /// Starts the backend with the native MSAL transport. Not while the demo runs or the cold-start
+    /// email prompt is up: nothing is known yet about which path (work/personal) to even try.
     pub fn start(
         &mut self,
         arguments: &Arguments,
         user_input: &Arc<user_activity::UserInput>,
-        #[cfg(windows)] sign_in_title: String,
+        #[cfg(windows)] _sign_in_title: String,
     ) {
         if self.mode.demo || self.mode.needs_email_prompt {
             return;
         }
         let (ui_events, receiver) = mpsc::unbounded_channel();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if arguments.endpoint.is_none() {
-            let stale_guest_logins = match &self.start_org {
-                Some(_) => Vec::new(),
-                None => self
-                    .orgs
-                    .list
-                    .iter()
-                    .filter(|org| org.guest)
-                    .map(|org| org.id.clone())
-                    .collect(),
-            };
-            self.browser = Some(crate::linux_browser::BrowserHost::new(
-                self.account.clone(),
-                self.context,
-                ui_events.clone(),
-                stale_guest_logins,
-                self.orgs.active_guest().is_some(),
-            ));
-        }
-        #[cfg(windows)]
-        let transport = self.transport(arguments, sign_in_title);
-        #[cfg(not(windows))]
         let transport = self.transport(arguments);
         let mut backend_events = backend::start_with_context(
             self.account.clone(),
             self.store.clone(),
             transport,
-            // On a personal account this only means showing the account as online.
             !arguments.read_only
                 && (self.mode.capabilities().work_presence
                     || self.context == TeamsContext::Personal),
@@ -227,60 +147,48 @@ impl AccountSession {
         self.events = Some(receiver);
     }
 
-    #[cfg(windows)]
-    fn transport(
-        &mut self,
-        arguments: &Arguments,
-        sign_in_title: String,
-    ) -> Arc<dyn session::Transport> {
-        let Some(endpoint) = arguments.endpoint.as_deref() else {
-            let webview_folder = match self.context {
-                TeamsContext::Work => WEBVIEW_FOLDER,
-                TeamsContext::Personal => PERSONAL_WEBVIEW_FOLDER,
-            };
-            let user_data_folder = match arguments.database.as_deref().and_then(Path::parent) {
-                Some(directory) => directory.join(webview_folder),
-                None => data_path(&self.account, webview_folder),
-            };
-            crate::inline_video::configure(user_data_folder.clone(), self.os_sso);
-            let transport = webview::start(webview::HostConfig {
-                user_data_folder,
-                os_sso: self.os_sso,
-                window_title: sign_in_title,
-                log: |line| app_base::diagnostics::record(line),
-                apps: match self.context {
-                    TeamsContext::Work => &session::App::ALL,
-                    TeamsContext::Personal => &session::App::PERSONAL,
-                },
-            });
-            self.task_dialog_host = Some(transport.clone());
-            return transport;
-        };
-        Arc::new(session::CdpTransport::new(endpoint))
-    }
-
-    #[cfg(not(windows))]
     fn transport(&self, arguments: &Arguments) -> Arc<dyn session::Transport> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(browser) = &self.browser {
-            return browser.start(self.store.clone());
+        if let Some(endpoint) = arguments.endpoint.as_deref() {
+            return Arc::new(session::CdpTransport::new(endpoint));
         }
-        Arc::new(session::CdpTransport::new(
-            arguments
-                .endpoint
-                .as_deref()
-                .unwrap_or(session::DEFAULT_ENDPOINT),
-        ))
+        let client = Arc::new(session::msal::MsalClient::new().expect("MSAL client"));
+        if self.context == TeamsContext::Personal {
+            let personal =
+                session::PersonalClient::new(self.account.name()).expect("personal client");
+            return Arc::new(session::NativeMsalTransport::for_personal(client, personal));
+        }
+        let account_key = self.account.name().unwrap_or("default");
+        let credential = session::msal_store::load_refresh_token(account_key)
+            .ok()
+            .flatten()
+            .map(|entry| session::msal::RefreshCredential {
+                refresh_token: entry.refresh_token,
+                client_id: entry.client_id,
+                home_tenant: entry.home_tenant,
+            });
+        let transport = if let Some(credential) = credential {
+            eprintln!("msal: loaded stored credential for {account_key}");
+            Arc::new(session::NativeMsalTransport::with_credential(
+                client, credential,
+            ))
+        } else {
+            eprintln!("msal: no stored credential for {account_key}, login required");
+            let transport = Arc::new(session::NativeMsalTransport::new(client));
+            let t = transport.clone();
+            let key = account_key.to_owned();
+            app_base::runtime::handle().spawn(async move {
+                if let Err(e) = run_msal_login(&t, &key).await {
+                    eprintln!("msal: login failed: {e}");
+                }
+            });
+            transport
+        };
+        transport
     }
 
     /// Unregisters the session's presence endpoint when the app quits.
     pub fn presence(&self) -> presence_link::Unregister {
         self.presence.clone()
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn browser(&self) -> Option<crate::linux_browser::BrowserHost> {
-        self.browser.clone()
     }
 
     /// What the window needs to open the account's guest orgs beside the home org.
@@ -290,80 +198,33 @@ impl AccountSession {
             mode: self.mode,
             database: self.database.clone(),
             start_org: self.start_org.clone(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            browser: self.browser.clone(),
-            #[cfg(windows)]
-            task_dialog_host: self.task_dialog_host.clone(),
         }
     }
 
-    /// Hands the session's account, orgs and sign-in browser to the window's state. The
+    /// Hands the session's account and orgs to the window's state. The
     /// events, when the backend runs, follow with [`SessionEvents::forward`].
     pub fn connect(self, state: &mut AppState) -> Option<SessionEvents> {
         state.account = self.account;
         state.orgs = self.orgs;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            state.browser = self.browser.clone().map(|browser| {
-                Arc::new(browser) as Arc<dyn crate::browser_control::BrowserControl>
-            });
-        }
-        #[cfg(windows)]
-        {
-            state.task_dialog_host = self.task_dialog_host;
-        }
         Some(SessionEvents {
             receiver: self.events?,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            browser: self.browser,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            guest: false,
         })
     }
 }
 
 impl SessionEvents {
-    pub fn new(
-        receiver: Option<mpsc::UnboundedReceiver<BackendEvent>>,
-        #[cfg(any(target_os = "linux", target_os = "macos"))] browser: Option<
-            crate::linux_browser::BrowserHost,
-        >,
-    ) -> Option<SessionEvents> {
+    pub fn new(receiver: Option<mpsc::UnboundedReceiver<BackendEvent>>) -> Option<SessionEvents> {
         Some(SessionEvents {
             receiver: receiver?,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            browser,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            guest: true,
         })
     }
 
     pub fn forward(self, state: Entity<AppState>, cx: &mut App) {
-        let SessionEvents {
-            mut receiver,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            browser,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            guest,
-        } = self;
+        let SessionEvents { mut receiver } = self;
         cx.spawn(async move |cx| {
             while let Some(event) = receiver.recv().await {
                 let kind = event.kind();
                 let started = std::time::Instant::now();
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Some(browser) = &browser
-                    && !guest
-                {
-                    browser.note_backend_event(&event);
-                }
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let BackendEvent::GuestOrgRefused(tenant_id) = &event
-                    && let Some(browser) = &browser
-                    && !state.read_with(cx, |state, _| state.call.is_some())
-                    && browser.request_guest_sign_in(tenant_id)
-                {
-                    continue;
-                }
                 state.update(cx, |state, cx| state.apply(event, cx));
                 app_base::diagnostics::record_if_slow(&kind, started.elapsed());
             }
@@ -379,6 +240,48 @@ pub(crate) fn data_path(account: &Account, name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+async fn run_msal_login(
+    transport: &session::NativeMsalTransport,
+    account_key: &str,
+) -> Result<(), String> {
+    let discovery = session::msal_config::ConfigDiscovery::new()
+        .ok_or_else(|| "failed to create config discovery client".to_string())?;
+    eprintln!("msal: discovering config…");
+    let config = discovery.discover().await?;
+    eprintln!("msal: discovered client_id={}", &config.client_id);
+
+    let result = session::msal_login::login(transport.msal_client(), &config).await?;
+    eprintln!("msal: login succeeded");
+
+    let credential = session::msal::RefreshCredential {
+        refresh_token: result
+            .grant
+            .refresh_token
+            .clone()
+            .ok_or_else(|| "no refresh token in login response".to_string())?,
+        client_id: config.client_id.clone(),
+        home_tenant: result.tenant.clone().unwrap_or_default(),
+    };
+
+    let entry = session::msal_store::RefreshTokenEntry {
+        refresh_token: credential.refresh_token.clone(),
+        home_tenant: credential.home_tenant.clone(),
+        client_id: credential.client_id.clone(),
+        issued_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    session::msal_store::store_refresh_token_async(account_key.to_owned(), entry)
+        .await
+        .map_err(|e| format!("failed to store refresh token: {e}"))?;
+    eprintln!("msal: stored credential for {account_key}");
+
+    transport.set_credential(credential).await;
+    eprintln!("msal: credential set on transport, backend should connect");
+    Ok(())
+}
+
 pub(crate) fn open_store(path: &Path) -> Store {
     for _ in 1..STORE_OPEN_ATTEMPTS {
         match Store::open(path) {
@@ -387,26 +290,6 @@ pub(crate) fn open_store(path: &Path) -> Store {
         }
     }
     Store::open(path).expect("cache database")
-}
-
-/// Drops the work WebView2 profile once, so Microsoft's account picker shows after a refused
-/// consumer token. The previous process may hold it a moment longer, hence the retries.
-#[cfg(windows)]
-fn drop_work_profile(account: &Account) {
-    let folder = data_path(account, WEBVIEW_FOLDER);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while folder.exists() && std::time::Instant::now() < deadline {
-        if std::fs::remove_dir_all(&folder).is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-    if folder.exists() {
-        app_base::diagnostics::record("os sso: the work profile could not be removed");
-    } else {
-        // Keep OS SSO off, but do not drop a fresh sign-in on every later start.
-        app_base::account_context::mark_os_sso_profile_dropped(account);
-    }
 }
 
 #[cfg(test)]
@@ -432,7 +315,6 @@ mod tests {
         let mut state = AppState::new(session.store.clone(), session.mode);
         assert!(session.connect(&mut state).is_none());
         assert_eq!(state.account, account);
-        assert!(state.browser.is_none());
     }
 
     #[test]

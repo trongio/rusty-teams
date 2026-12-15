@@ -50,4 +50,3 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
-webview.workspace = true

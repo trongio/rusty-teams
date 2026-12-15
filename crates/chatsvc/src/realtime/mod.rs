@@ -136,7 +136,10 @@ impl Realtime {
             replies,
         };
         // Personal must never touch the work IC3 token, even when TEAMS_PAGE_TROUTER is unset.
-        let native = config.native && config.app != App::Personal;
+        let native = match config.app {
+            App::Personal => session.personal_client().is_some(),
+            _ => config.native,
+        };
         let liveness = if native {
             Liveness::checked()
         } else {

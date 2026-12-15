@@ -5,6 +5,9 @@
 //! `X-Skypetoken` for chatsvc/CSA. SkypeToken and bearers stay in the page; Rust only sees
 //! status and JSON bodies (ADR 0031).
 
+use std::time::Duration;
+
+use serde_json::Value;
 use session::trusted_url::{HostRule, trusted_https_url};
 use session::{ApiResponse, App, Request, Session};
 
@@ -28,6 +31,27 @@ pub(crate) fn is_allowed_personal_fetch_url(url: &str) -> bool {
         && trusted_https_url(url, PERSONAL_FETCH_HOSTS).is_some()
 }
 
+/// One request of the personal account: from Rust with the browserless client, else in the page.
+/// Both take the same arguments and answer `{status, retryAfter, body}`.
+pub(super) async fn personal_fetch(session: &Session, args: &Value) -> Result<Value> {
+    personal_fetch_allowing(session, args, Duration::ZERO).await
+}
+
+/// Like [`personal_fetch`], with `extra` time, e.g. for a large upload.
+pub(super) async fn personal_fetch_allowing(
+    session: &Session,
+    args: &Value,
+    extra: Duration,
+) -> Result<Value> {
+    if let Some(client) = session.personal_client() {
+        return Ok(client.fetch(args, extra).await);
+    }
+    session
+        .run_page_script_allowing(App::Personal, PERSONAL_COOKIE_FETCH, args, extra)
+        .await
+        .map_err(|error| Error::UnexpectedAnswer(error.to_string()))
+}
+
 pub struct PersonalCookieTransport {
     session: Session,
 }
@@ -48,15 +72,7 @@ impl MessageTransport for PersonalCookieTransport {
                 request.url
             )));
         }
-        let answer = self
-            .session
-            .run_page_script(
-                App::Personal,
-                PERSONAL_COOKIE_FETCH,
-                &skype_fetch_args(&request),
-            )
-            .await
-            .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
+        let answer = personal_fetch(&self.session, &skype_fetch_args(&request)).await?;
         Ok(skype_fetch_answer(answer))
     }
 }

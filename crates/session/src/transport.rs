@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde_json::json;
 
@@ -7,6 +8,8 @@ use crate::app::{App, find_app_tab, has_login_tab};
 use crate::error::Result;
 use crate::events::{TabControl, TabEvents, open};
 use crate::http::list_targets;
+use crate::msal::{MsalClient, RefreshCredential};
+use crate::personal_client::PersonalClient;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type OpenedTab = (TabControl, Option<TabEvents>);
@@ -44,6 +47,21 @@ pub trait Transport: Send + Sync {
 
     /// While held the host must not navigate the app on its own (no parking).
     fn hold(&self, _app: App, _held: bool) {}
+
+    /// Sends the requests of a personal account without a page, when this transport can.
+    fn personal_client(&self) -> Option<Arc<PersonalClient>> {
+        None
+    }
+
+    /// The native MSAL client, when this transport manages tokens natively.
+    fn msal_client(&self) -> Option<Arc<MsalClient>> {
+        None
+    }
+
+    /// Shared lock around the refresh credential, when this transport manages tokens natively.
+    fn msal_credential_lock(&self) -> Option<Arc<tokio::sync::RwLock<Option<RefreshCredential>>>> {
+        None
+    }
 }
 
 pub struct CdpTransport {

@@ -201,6 +201,12 @@ pub async fn supervise_personal(
             }
         }
     };
+    let client = session.personal_client();
+    if let Some(client) = &client {
+        tokio::spawn(client.clone().supervise());
+        tokio::spawn(report_sign_in(client.clone(), events.clone()));
+        client.signed_in().await;
+    }
     let nudge = Arc::new(tokio::sync::Notify::new());
     let _ = events.send(BackendEvent::PersonalNudge(nudge.clone()));
     // Lets the outbox send through the same page-fetch session once it is connected.
@@ -221,6 +227,9 @@ pub async fn supervise_personal(
     let connected_at = Instant::now();
     let mut first_pass = true;
     loop {
+        if let Some(client) = &client {
+            client.signed_in().await;
+        }
         if cache
             .account_read_at
             .is_none_or(|at| at.elapsed() >= ACCOUNT_INTERVAL)
@@ -250,6 +259,27 @@ pub async fn supervise_personal(
         tokio::select! {
             _ = tokio::time::sleep(SYNC_INTERVAL) => {}
             _ = nudge.notified() => {}
+        }
+    }
+}
+
+/// Shows each step of the browserless sign-in, for the first one and for any later one.
+async fn report_sign_in(client: Arc<session::PersonalClient>, events: EventSender) {
+    let mut states = client.sign_in_state();
+    loop {
+        let state = states.borrow_and_update().clone();
+        let connection = match state {
+            session::PersonalSignIn::Starting
+            | session::PersonalSignIn::Requesting
+            | session::PersonalSignIn::SignedIn => ConnectionState::Connecting,
+            session::PersonalSignIn::AwaitingUser(_) | session::PersonalSignIn::Stopped => {
+                ConnectionState::LoginRequired
+            }
+        };
+        let _ = events.send(BackendEvent::PersonalSignIn(client.clone(), state));
+        let _ = events.send(BackendEvent::Connection(connection));
+        if states.changed().await.is_err() || events.is_closed() {
+            return;
         }
     }
 }

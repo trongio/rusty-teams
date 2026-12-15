@@ -700,6 +700,9 @@ auth:
     live_unavailable: Live-updates niet beschikbaar
     last_synced: "Laatst gesynchroniseerd %{time}"
     sign_in_page: "Aanmeldpagina: %{host}"
+    device_code: "Aanmelden is vereist. Voer de code %{code} in op %{page}"
+    device_code_action: "Code kopiëren en pagina openen"
+    device_code_expired: "De aanmeldcode is niet meer geldig"
 shell:
   settings_and_more: Instellingen en meer
 status_menu:

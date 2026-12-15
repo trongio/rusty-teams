@@ -1213,6 +1213,9 @@ auth:
     live_unavailable: Mises à jour en direct indisponibles
     last_synced: "Dernière synchronisation %{time}"
     sign_in_page: "Page de connexion : %{host}"
+    device_code: "Connexion requise. Saisis le code %{code} sur %{page}"
+    device_code_action: "Copier le code et ouvrir la page"
+    device_code_expired: "Le code de connexion n'est plus valide"
   email_prompt:
     title: Se connecter à Teams
     hint: "Saisissez votre adresse e-mail pour que l'application distingue un compte professionnel ou scolaire d'un compte personnel."

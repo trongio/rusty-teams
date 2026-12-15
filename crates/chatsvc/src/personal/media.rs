@@ -4,9 +4,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use session::{ApiResponse, App, Session};
+use session::{ApiResponse, Session};
 
-use super::cookie_fetch::PERSONAL_COOKIE_FETCH;
+use super::cookie_fetch::{personal_fetch, personal_fetch_allowing};
 use super::presence::mri_for_user_id;
 use super::protocol::{PersonalOperation, PersonalProtocol};
 use crate::ams::{AmsImage, upload_allowance, uploaded_object_id};
@@ -135,10 +135,7 @@ async fn profile(session: &Session, mri: &str) -> Result<Option<Value>> {
         "method": "GET",
         "headers": {},
     });
-    let answer = session
-        .run_page_script(App::Personal, PERSONAL_COOKIE_FETCH, &args)
-        .await
-        .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
+    let answer = personal_fetch(session, &args).await?;
     let answer = skype_fetch_answer(answer);
     if matches!(answer.status, 400 | 404) {
         return Ok(None);
@@ -168,10 +165,7 @@ async fn download_avatar_mri(
         "authMode": "cookie",
     });
     fetch_image_view(&target, || async {
-        let answer = session
-            .run_page_script(App::Personal, PERSONAL_COOKIE_FETCH, &args)
-            .await
-            .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
+        let answer = personal_fetch(session, &args).await?;
         Ok(skype_fetch_answer(answer))
     })
     .await
@@ -193,10 +187,7 @@ pub async fn download_image(session: &Session, url: &str) -> Result<LinkImage> {
         "authMode": "skype_token",
     });
     fetch_image_view(&target, || async {
-        let answer = session
-            .run_page_script(App::Personal, PERSONAL_COOKIE_FETCH, &args)
-            .await
-            .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
+        let answer = personal_fetch(session, &args).await?;
         Ok(skype_fetch_answer(answer))
     })
     .await
@@ -263,11 +254,9 @@ async fn graph_files_get(session: &Session, url: &str, binary: bool) -> Result<A
             "binary": binary,
             "authMode": "graph",
         });
-        session
-            .run_page_script(App::Personal, PERSONAL_COOKIE_FETCH, &args)
+        personal_fetch(&session, &args)
             .await
             .map(skype_fetch_answer)
-            .map_err(|error| Error::UnexpectedAnswer(error.to_string()))
     };
     let answer = get(json!({})).await?;
     if answer.status != 403 {
@@ -293,16 +282,8 @@ pub async fn upload_image(
         },
     });
     // A large upload can take minutes; on the shared queue it would hold up sync.
-    let answer = session
-        .with_independent_page_queue()
-        .run_page_script_allowing(
-            App::Personal,
-            PERSONAL_COOKIE_FETCH,
-            &args,
-            upload_allowance(bytes),
-        )
-        .await
-        .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
+    let session = session.with_independent_page_queue();
+    let answer = personal_fetch_allowing(&session, &args, upload_allowance(bytes)).await?;
     let answer = skype_fetch_answer(answer);
     ensure_success(&answer)?;
     uploaded_image(&answer.body)
@@ -322,6 +303,7 @@ fn uploaded_image(body: &Value) -> Result<AmsImage> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::cookie_fetch::PERSONAL_COOKIE_FETCH;
     use super::*;
 
     #[test]

@@ -127,6 +127,28 @@ fn sign_in_page_detail(kind: BannerKind, host: Option<&str>) -> Option<String> {
     Some(sign_in_page_text(host))
 }
 
+fn personal_sign_in_text(banner: &mut BannerText, sign_in: &session::PersonalSignIn) {
+    use app_base::ui_locale::tr;
+    banner.detail = None;
+    match sign_in {
+        session::PersonalSignIn::AwaitingUser(code) => {
+            let page = code.page.trim_start_matches("https://");
+            banner.text = tr("auth.banner.device_code")
+                .replace("%{code}", &code.user_code)
+                .replace("%{page}", page.trim_start_matches("www."));
+            banner.action = Some(tr("auth.banner.device_code_action"));
+        }
+        session::PersonalSignIn::Stopped => {
+            banner.text = tr("auth.banner.device_code_expired");
+            banner.action = Some(tr("auth.sign_in"));
+        }
+        _ => {
+            banner.text = tr("auth.banner.connecting");
+            banner.action = None;
+        }
+    }
+}
+
 /// The way back to the home org, offered while an open guest org cannot connect.
 fn leave_label(kind: BannerKind, orgs: &app_base::orgs::Orgs) -> Option<String> {
     let stuck = matches!(
@@ -243,7 +265,40 @@ impl AppState {
             banner.detail = Some(detail);
         }
         banner.leave = leave_label(kind, &self.orgs);
+        if kind == BannerKind::SignIn
+            && let Some((_, sign_in)) = &self.personal_sign_in
+        {
+            personal_sign_in_text(&mut banner, sign_in);
+        }
         Some(banner)
+    }
+
+    /// The personal sign-in waits for the user: a code to enter, or a new one to ask for.
+    pub fn personal_sign_in_waits(&self) -> bool {
+        matches!(
+            self.personal_sign_in,
+            Some((
+                _,
+                session::PersonalSignIn::AwaitingUser(_) | session::PersonalSignIn::Stopped
+            ))
+        )
+    }
+
+    /// The banner's sign-in button: copies the code and opens Microsoft's page, or asks for a new
+    /// code after the last one expired. Answers whether a personal sign-in was waiting.
+    pub fn continue_personal_sign_in(&self, cx: &mut App) -> bool {
+        match &self.personal_sign_in {
+            Some((_, session::PersonalSignIn::AwaitingUser(code))) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(code.user_code.clone()));
+                app_base::open_link::open_url(cx, &code.page);
+                true
+            }
+            Some((client, session::PersonalSignIn::Stopped)) => {
+                client.restart();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn retry_live(&mut self) {
@@ -288,6 +343,22 @@ mod tests {
         assert!(leave_label(BannerKind::SignIn, &orgs).is_none());
         assert!(back_to_home(&orgs).is_none());
     }
+    #[test]
+    fn a_personal_sign_in_shows_the_code_and_where_to_enter_it() {
+        let mut banner = banner_text(BannerKind::SignIn, None);
+        let code = session::DeviceCode {
+            user_code: "ABCD1234".into(),
+            page: "https://www.microsoft.com/link".into(),
+        };
+        super::personal_sign_in_text(&mut banner, &session::PersonalSignIn::AwaitingUser(code));
+        assert!(banner.text.contains("ABCD1234"));
+        assert!(banner.text.contains("microsoft.com/link"));
+        assert!(banner.action.is_some());
+        super::personal_sign_in_text(&mut banner, &session::PersonalSignIn::Stopped);
+        assert!(!banner.text.contains("ABCD1234"));
+        assert!(banner.action.is_some());
+    }
+
     #[test]
     fn a_short_bad_state_never_shows() {
         let mut timing = BannerTiming::default();

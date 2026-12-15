@@ -2,10 +2,16 @@ mod app;
 mod error;
 mod events;
 mod http;
+pub mod msal;
+pub mod msal_config;
 pub mod msal_key;
+pub mod msal_login;
+pub mod msal_store;
+pub mod msal_transport;
 mod native;
 mod page_script;
 pub mod personal_account;
+mod personal_client;
 mod request;
 mod request_count;
 mod scope;
@@ -21,9 +27,11 @@ pub mod user_realm;
 pub use app::{App, MCAS_SUFFIX, Target, find_app_tab, has_login_tab, is_login_url, is_mcas_url};
 pub use error::{Error, Result};
 pub use events::{TabChannel, TabCommand, TabControl, TabEvent, TabEvents};
+pub use msal_transport::NativeMsalTransport;
 pub use native::ensure_crypto_provider;
 pub use page_script::token_acquirer_script;
 pub use personal_account::is_consumer_token_refused;
+pub use personal_client::{DeviceCode, PersonalClient, PersonalSignIn, delete_saved_sign_in};
 pub use request::{
     ApiResponse, AugloopExchange, AugloopStage, BodyToken, Method, Request, SignalrExchange,
 };

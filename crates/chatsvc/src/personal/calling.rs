@@ -3,9 +3,9 @@
 
 use serde_json::{Value, json};
 use session::trusted_url::{HostRule, trusted_https_url};
-use session::{ApiResponse, App, Request, Session};
+use session::{ApiResponse, Request, Session};
 
-use super::cookie_fetch::PERSONAL_COOKIE_FETCH;
+use super::cookie_fetch::personal_fetch;
 use crate::error::{Error, Result};
 use crate::pins::transport::{skype_fetch_answer, skype_fetch_args};
 
@@ -25,27 +25,13 @@ pub async fn send_call_request(session: &Session, request: &Request) -> Result<A
             "refusing a personal call request to another host".into(),
         ));
     }
-    let answer = session
-        .run_page_script(
-            App::Personal,
-            PERSONAL_COOKIE_FETCH,
-            &skype_fetch_args(request),
-        )
-        .await
-        .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
+    let answer = personal_fetch(session, &skype_fetch_args(request)).await?;
     Ok(skype_fetch_answer(answer))
 }
 
 /// The account's own MRI, e.g. `8:live:name`, as its SkypeToken names it.
 pub async fn own_mri(session: &Session) -> Result<String> {
-    let answer = session
-        .run_page_script(
-            App::Personal,
-            PERSONAL_COOKIE_FETCH,
-            &json!({"authMode": "identity"}),
-        )
-        .await
-        .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
+    let answer = personal_fetch(session, &json!({"authMode": "identity"})).await?;
     mri_from_answer(&answer)
         .ok_or_else(|| Error::UnexpectedAnswer("no account id on the personal page".into()))
 }

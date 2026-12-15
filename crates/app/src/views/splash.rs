@@ -42,6 +42,8 @@ pub struct StartupFacts<'a> {
     pub opening: Option<String>,
     /// The host the sign-in window shows, while it is open.
     pub sign_in_host: Option<&'a str>,
+    /// The banner has the next sign-in step, so the splash must not cover it.
+    pub sign_in_in_banner: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,9 @@ pub fn phase(facts: &StartupFacts) -> Phase {
             running: false,
             hint: None,
         };
+    }
+    if facts.sign_in_in_banner {
+        return Phase::Ready;
     }
     // Managed-browser phases must win over a warm cache, or re-auth would
     // skip the splash and never show opening/awaiting/finishing/failed copy.
@@ -344,6 +349,7 @@ mod tests {
             demo: false,
             opening: None,
             sign_in_host: None,
+            sign_in_in_banner: false,
         }
     }
 
@@ -403,6 +409,14 @@ mod tests {
             ..facts(9000, &online)
         };
         assert_eq!(phase(&synced), Phase::Ready);
+    }
+
+    #[test]
+    fn a_sign_in_code_in_the_banner_is_never_covered() {
+        let connection = ConnectionState::LoginRequired;
+        let mut facts = facts(10, &connection);
+        facts.sign_in_in_banner = true;
+        assert_eq!(phase(&facts), Phase::Ready);
     }
 
     #[test]

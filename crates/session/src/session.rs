@@ -10,6 +10,7 @@ use tokio::time::{Instant, sleep};
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::events::TabControl;
+use crate::msal::{MsalClient, RefreshCredential};
 use crate::native::NativeHttp;
 use crate::request::{ApiResponse, Method, Outcome, Request, WireRequest, WireResult};
 use crate::scope::Scope;
@@ -105,6 +106,8 @@ pub struct Session {
     token_waits: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     native: Option<Arc<NativeHttp>>,
     tenant: Option<Arc<str>>,
+    msal_client: Option<Arc<MsalClient>>,
+    msal_credential: Option<Arc<tokio::sync::RwLock<Option<RefreshCredential>>>>,
 }
 
 impl Session {
@@ -121,6 +124,8 @@ impl Session {
         config: SessionConfig,
     ) -> Result<Self> {
         transport.check().await?;
+        let msal_client = transport.msal_client();
+        let msal_credential = transport.msal_credential_lock();
         Ok(Session {
             native: native_http(&config),
             tenant: None,
@@ -130,7 +135,42 @@ impl Session {
             force_refresh: Arc::new(AtomicUsize::new(0)),
             no_token_until: Arc::default(),
             token_waits: Arc::default(),
+            msal_client,
+            msal_credential,
         })
+    }
+
+    /// Create a session backed by a native MSAL client instead of a browser page.
+    pub async fn with_msal(
+        transport: Arc<dyn Transport>,
+        config: SessionConfig,
+        client: Arc<MsalClient>,
+        credential: RefreshCredential,
+    ) -> Result<Self> {
+        transport.check().await?;
+        Ok(Session {
+            native: native_http(&config),
+            tenant: None,
+            transport,
+            tabs: Self::page_connections(&config),
+            config,
+            force_refresh: Arc::new(AtomicUsize::new(0)),
+            no_token_until: Arc::default(),
+            token_waits: Arc::default(),
+            msal_client: Some(client),
+            msal_credential: Some(Arc::new(tokio::sync::RwLock::new(Some(credential)))),
+        })
+    }
+
+    pub fn msal_client(&self) -> Option<&Arc<MsalClient>> {
+        self.msal_client.as_ref()
+    }
+
+    pub(crate) fn msal_parts(&self) -> Option<(Arc<MsalClient>, RefreshCredential)> {
+        let client = self.msal_client.as_ref()?.clone();
+        let cred_lock = self.msal_credential.as_ref()?.clone();
+        let credential = cred_lock.try_read().ok()?.clone()?;
+        Some((client, credential))
     }
 
     /// The personal path runs its own app set, so the queue follows the config.
@@ -163,8 +203,17 @@ impl Session {
             no_token_until: Arc::default(),
             token_waits: Arc::default(),
             tenant: Some(tenant_id.to_ascii_lowercase().into()),
+            msal_client: self.msal_client.clone(),
+            msal_credential: self.msal_credential.clone(),
             ..self.clone()
         }
+    }
+
+    /// The browserless client of a personal session; `None` while a page does its requests.
+    pub fn personal_client(&self) -> Option<Arc<crate::PersonalClient>> {
+        self.is_personal()
+            .then(|| self.transport.personal_client())
+            .flatten()
     }
 
     /// A Teams Free session, whose page holds no work tokens.
@@ -334,6 +383,21 @@ impl Session {
         if let Some(native) = &self.native {
             return native.token_in(self, app, scope, force_refresh).await;
         }
+        if let Some((client, credential)) = self.msal_parts() {
+            return match client
+                .access_token(scope, self.tenant.as_deref(), &credential)
+                .await
+            {
+                Ok(token) => Ok(token),
+                Err(crate::msal::TokenError::InteractionRequired(msg)) => {
+                    Err(Error::LoginRequired(msg))
+                }
+                Err(error) => Err(Error::NoFreshToken {
+                    scope: scope.to_string(),
+                    detail: format!(" (msal: {error:?})"),
+                }),
+            };
+        }
         match self
             .run_with_token(
                 app,
@@ -396,6 +460,21 @@ impl Session {
                 .await
         {
             return Ok((results, Path::Native));
+        }
+        // With a native MSAL client there is no browser page to fall back to.
+        if self.msal_client.is_some() {
+            let detail = self
+                .native
+                .as_ref()
+                .and_then(|n| n.take_msal_error())
+                .unwrap_or_default();
+            if detail.contains("interaction required") || detail.contains("InteractionRequired") {
+                return Err(Error::LoginRequired(detail));
+            }
+            return Err(Error::NoFreshToken {
+                scope: scope.to_string(),
+                detail: format!(" (native MSAL: {detail})"),
+            });
         }
         if let Some(trace) = trace::current() {
             trace.set_phase(Phase::Page);

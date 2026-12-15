@@ -21,6 +21,9 @@ use super::runner::CallbackPipes;
 
 const REGISTRAR: &str = "https://teams.cloud.microsoft/registrar/prod/V2/registrations";
 const UI_VERSION: &str = "1415/26091712213";
+/// With an older version the service accepts a personal endpoint but sends it no rings.
+const PERSONAL_UI_VERSION: &str = "1415/26121018742";
+const PERSONAL_REGISTRAR: &str = "https://teams.microsoft.com/registrar/prod/v2/registrations";
 const CLIENT_VERSION: &str = "2026.36.01.1";
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(100);
@@ -92,6 +95,46 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
 
 fn percent_encode(text: &str) -> String {
     utf8_percent_encode(text, URI_COMPONENT).to_string()
+}
+
+fn personal_socket_url(host: &str, endpoint_id: &str, correlation: &str, now_ms: u128) -> String {
+    let client_info =
+        json!({"cv": CLIENT_VERSION, "ua": "SkypeSpaces", "hr": "", "v": PERSONAL_UI_VERSION})
+            .to_string();
+    format!(
+        "wss://{host}/v4/c?tc={}&timeout=40&epid={endpoint_id}&ccid=&cor_id={correlation}&con_num={now_ms}_0",
+        percent_encode(&client_info)
+    )
+}
+
+/// What a personal endpoint registers. One for calls registers twice, the second id ends in `-gg`.
+/// With other values the service accepts the endpoint but sends it nothing (seen live).
+fn personal_registrations(ringable: bool, endpoint_id: &str, surl: &str) -> Vec<Value> {
+    let registration = |id: String, language: &str, product: Option<&str>| {
+        let (app_id, template_key, context) = match ringable {
+            true => ("SkypeSpacesWeb", "TFLSkypeSpacesWeb_2.0", "TFL"),
+            false => ("TeamsCDLWebWorker", "TeamsCDLWebWorker_2.7", ""),
+        };
+        let mut description = json!({
+            "appId": app_id, "aesKey": "", "languageId": language, "platform": "chrome",
+            "templateKey": template_key, "platformUIVersion": PERSONAL_UI_VERSION,
+        });
+        if let Some(product) = product {
+            description["productContext"] = json!(product);
+        }
+        json!({
+            "clientDescription": description, "registrationId": id, "nodeId": "",
+            "transports": {"TROUTER": [{"context": context, "path": surl, "ttl": 3600}]},
+        })
+    };
+    let id = endpoint_id.to_owned();
+    match ringable {
+        true => vec![
+            registration(id, "en-US", None),
+            registration(format!("{endpoint_id}-gg"), "", Some("")),
+        ],
+        false => vec![registration(id, "en-US", Some("TFL"))],
+    }
 }
 
 pub(super) fn registration_body(ringable: bool, endpoint_id: &str, surl: &str) -> Value {
@@ -330,6 +373,8 @@ pub(super) struct NativeTrouter {
     pub resend: Arc<Notify>,
     pub endpoint_id: String,
     force_refresh: bool,
+    /// The SkypeToken of the last personal connection, to ask for another one once it is refused.
+    personal_token: Option<String>,
     retry: u32,
     retry_signal: Option<Arc<Notify>>,
     ack_counter: u64,
@@ -377,6 +422,7 @@ impl NativeTrouter {
             resend,
             endpoint_id: uuid::Uuid::new_v4().to_string(),
             force_refresh: false,
+            personal_token: None,
             retry: 0,
             retry_signal,
             ack_counter: 0,
@@ -387,6 +433,19 @@ impl NativeTrouter {
     }
 
     pub(super) async fn token(&mut self) -> session::Result<String> {
+        if let Some(client) = self.session.personal_client() {
+            let used = self
+                .personal_token
+                .as_deref()
+                .filter(|_| self.force_refresh);
+            let token = client
+                .skype_token(used)
+                .await
+                .map_err(session::Error::LoginRequired)?;
+            self.personal_token = Some(token.clone());
+            self.force_refresh = false;
+            return Ok(token);
+        }
         // Held in Rust like the registrar's token for the same scope, so a reconnect or a
         // restarted start does not run another lookup in the tab.
         let token = self
@@ -467,6 +526,10 @@ impl NativeTrouter {
             }
         };
         session::ensure_crypto_provider();
+        let socket_url = match self.config.app {
+            App::Personal => personal_socket_url,
+            _ => socket_url,
+        };
         let url = socket_url(
             &self.host,
             &self.endpoint_id,
@@ -609,9 +672,15 @@ impl NativeTrouter {
         };
         match frame.kind {
             '1' => {
-                let authenticate = json!({"name": "user.authenticate", "args": [{"headers": {
-                    "X-Ms-Test-User": "False", "Authorization": format!("Bearer {}", connection.token), "X-MS-Migration": "True",
-                }}]});
+                let mut headers = json!({"X-Ms-Test-User": "False", "X-MS-Migration": "True"});
+                match self.config.app {
+                    App::Personal => headers["X-Skypetoken"] = json!(connection.token),
+                    _ => {
+                        headers["Authorization"] = json!(format!("Bearer {}", connection.token));
+                    }
+                }
+                let authenticate =
+                    json!({"name": "user.authenticate", "args": [{"headers": headers}]});
                 send(connection, format!("5:::{authenticate}")).await;
             }
             '2' => send(connection, "2::".to_owned()).await,
@@ -720,7 +789,18 @@ impl NativeTrouter {
                     self.forward(&callback.to_string());
                     return true;
                 }
-                if let Some(payload) = notification_payload(&path, body.as_ref(), now_ms()) {
+                if let Some(mut payload) = notification_payload(&path, body.as_ref(), now_ms()) {
+                    // A personal message event carries the whole message, so it shows at once.
+                    if self.config.app == App::Personal
+                        && !self.config.ringable
+                        && matches!(
+                            payload["eventKind"].as_str(),
+                            Some("new_message" | "message_update")
+                        )
+                        && let Some(resource) = body.as_ref().and_then(|body| body.get("resource"))
+                    {
+                        payload["message"] = resource.clone();
+                    }
                     self.forward(&payload.to_string());
                 }
             }
@@ -776,6 +856,25 @@ impl NativeTrouter {
         if !surl.is_empty() {
             self.surl = surl.to_owned();
         }
+        if let Some(client) = self.session.personal_client() {
+            for body in personal_registrations(self.config.ringable, &self.endpoint_id, &self.surl)
+            {
+                let args = json!({
+                    "url": PERSONAL_REGISTRAR, "method": "POST", "body": body,
+                    "headers": {"X-MS-Migration": "True", "Accept": "application/json, text/javascript"},
+                });
+                let answer = client.fetch(&args, Duration::ZERO).await;
+                let status = answer["status"].as_u64().unwrap_or(0);
+                if status == 0 {
+                    return Err("registrar_failed".to_owned());
+                }
+                if !(200..300).contains(&status) {
+                    return Err(format!("registrar_http_{status}"));
+                }
+            }
+            self.registered_at = Some(Instant::now());
+            return Ok(());
+        }
         let mut request = Request::with_body(
             Method::Post,
             REGISTRAR,
@@ -805,6 +904,20 @@ impl NativeTrouter {
 
     async fn unregister(&self) {
         if self.registered_at.is_none() {
+            return;
+        }
+        if let Some(client) = self.session.personal_client() {
+            for body in personal_registrations(self.config.ringable, &self.endpoint_id, &self.surl)
+                .iter()
+                .rev()
+            {
+                let id = body["registrationId"].as_str().unwrap_or_default();
+                let args = json!({
+                    "url": format!("{PERSONAL_REGISTRAR}/{id}"), "method": "DELETE",
+                    "headers": {"X-MS-Migration": "True"},
+                });
+                let _ = timeout(STOP_STEP_TIMEOUT, client.fetch(&args, Duration::ZERO)).await;
+            }
             return;
         }
         let mut request = Request::get(format!("{REGISTRAR}/{}", self.endpoint_id));
@@ -1077,6 +1190,34 @@ mod tests {
         );
         assert_eq!(parse_frame("garbage"), None);
         assert_eq!(parse_frame("12::"), None);
+    }
+
+    #[test]
+    fn a_personal_endpoint_registers_like_the_web_client() {
+        let quiet = personal_registrations(false, "ep", "https://surl/");
+        assert_eq!(quiet.len(), 1);
+        assert_eq!(quiet[0]["registrationId"], "ep");
+        let description = &quiet[0]["clientDescription"];
+        assert_eq!(description["templateKey"], "TeamsCDLWebWorker_2.7");
+        assert_eq!(description["productContext"], "TFL");
+        assert_eq!(quiet[0]["transports"]["TROUTER"][0]["context"], "");
+        let ringing = personal_registrations(true, "ep", "https://surl/");
+        assert_eq!(ringing.len(), 2);
+        assert_eq!(ringing[1]["registrationId"], "ep-gg");
+        assert!(
+            ringing[0]["clientDescription"]
+                .get("productContext")
+                .is_none()
+        );
+        assert_eq!(ringing[1]["clientDescription"]["productContext"], "");
+        for body in &ringing {
+            assert_eq!(
+                body["clientDescription"]["templateKey"],
+                "TFLSkypeSpacesWeb_2.0"
+            );
+            assert_eq!(body["transports"]["TROUTER"][0]["context"], "TFL");
+        }
+        assert!(personal_socket_url("h", "ep", "c", 1).contains("SkypeSpaces"));
     }
 
     #[test]

@@ -95,6 +95,8 @@ enum Resync {
 pub enum BackendEvent {
     Connection(ConnectionState),
     BrowserSignIn(BrowserSignInState),
+    /// How far the browserless sign-in of a personal account is.
+    PersonalSignIn(Arc<session::PersonalClient>, session::PersonalSignIn),
     /// The host of the page the managed sign-in window shows, while it is open.
     SignInHost(Option<String>),
     Engine(Arc<Engine>),
@@ -136,6 +138,7 @@ impl BackendEvent {
         match self {
             BackendEvent::Connection(_) => "Connection".into(),
             BackendEvent::BrowserSignIn(_) => "BrowserSignIn".into(),
+            BackendEvent::PersonalSignIn(..) => "PersonalSignIn".into(),
             BackendEvent::SignInHost(_) => "SignInHost".into(),
             BackendEvent::Engine(_) => "Engine".into(),
             BackendEvent::Calls(_) => "Calls".into(),

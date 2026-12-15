@@ -15,12 +15,8 @@ mod i18n;
 mod inline_video;
 #[cfg(test)]
 mod layout_guard;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod linux_browser;
 #[cfg(target_os = "linux")]
 mod linux_install;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod linux_park;
 mod linux_update;
 mod loaded_orgs;
 #[cfg(any(target_os = "macos", test))]
@@ -300,11 +296,6 @@ fn main() {
     session.start(&arguments, &user_input);
     let mode = session.mode;
     let presence = session.presence();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let browser = session.browser();
-
-    #[cfg(target_os = "linux")]
-    let browser_on_exit = browser.clone();
     let startup_zoom = appearance::load(&store).zoom;
     let platform = zoom::wrap(
         gpui_kit::platform::current_platform(false),
@@ -333,22 +324,12 @@ fn main() {
         .with_assets(app_base::assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            #[cfg(target_os = "macos")]
-            let browser_on_quit = browser.clone();
             cx.on_app_quit(move |cx| {
-                // The process ends after this: a call report still waiting for its
-                // diagnostics or for the writer task is written now, or it is lost.
                 let states = loaded_orgs::handle(cx)
                     .map(|orgs| orgs.read(cx).states())
                     .unwrap_or_default();
                 for state in states {
                     state.update(cx, |state, _| state.write_call_reports_on_quit());
-                }
-                // On macOS `run` never returns (NSApp terminates the process), so the
-                // cleanup after it never runs. Stop the managed Chrome here instead.
-                #[cfg(target_os = "macos")]
-                if let Some(browser) = &browser_on_quit {
-                    browser.stop();
                 }
                 updater::exit_after_grace();
                 async {}
@@ -465,10 +446,6 @@ fn main() {
             .detach();
         });
     presence.on_exit(ENDPOINT_UNREGISTER_TIMEOUT);
-    #[cfg(target_os = "linux")]
-    if let Some(browser) = browser_on_exit {
-        browser.stop();
-    }
     #[cfg(windows)]
     updater::exit_now();
 }

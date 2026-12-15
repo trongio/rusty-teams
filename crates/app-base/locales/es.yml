@@ -700,6 +700,9 @@ auth:
     live_unavailable: Actualizaciones en directo no disponibles
     last_synced: "Última sincronización %{time}"
     sign_in_page: "Página de inicio de sesión: %{host}"
+    device_code: "Debes iniciar sesión. Introduce el código %{code} en %{page}"
+    device_code_action: "Copiar código y abrir página"
+    device_code_expired: "El código de inicio de sesión ya no es válido"
 shell:
   settings_and_more: Configuración y más
 status_menu:

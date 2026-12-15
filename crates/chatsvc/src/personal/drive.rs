@@ -1,10 +1,10 @@
 //! The account's own OneDrive, through the page's Graph token (ADR 0031).
 
 use serde_json::{Value, json};
-use session::{ApiResponse, App, Method, Session};
+use session::{ApiResponse, Method, Session};
 
-use super::cookie_fetch::PERSONAL_COOKIE_FETCH;
-use crate::error::{Error, Result};
+use super::cookie_fetch::personal_fetch;
+use crate::error::Result;
 use crate::pins::transport::skype_fetch_answer;
 
 const DRIVE: &str = "https://graph.microsoft.com/v1.0/me/drive/";
@@ -23,9 +23,5 @@ pub async fn drive_request(
         "body": body,
         "authMode": "graph",
     });
-    session
-        .run_page_script(App::Personal, PERSONAL_COOKIE_FETCH, &args)
-        .await
-        .map(skype_fetch_answer)
-        .map_err(|error| Error::UnexpectedAnswer(error.to_string()))
+    personal_fetch(session, &args).await.map(skype_fetch_answer)
 }

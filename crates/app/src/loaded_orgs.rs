@@ -24,10 +24,6 @@ pub struct GuestSetup {
     /// Guest caches sit beside the home cache the `--database` flag names.
     pub database: Option<PathBuf>,
     pub start_org: Option<Org>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub browser: Option<crate::linux_browser::BrowserHost>,
-    #[cfg(windows)]
-    pub task_dialog_host: Option<Arc<webview::WebViewTransport>>,
 }
 
 impl GuestSetup {
@@ -57,16 +53,6 @@ impl GuestSetup {
             state.org_unread = org_unread;
             state.org_sign_in = org_sign_in;
             state.shown = false;
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                state.browser = self.browser.clone().map(|browser| {
-                    Arc::new(browser) as Arc<dyn crate::browser_control::BrowserControl>
-                });
-            }
-            #[cfg(windows)]
-            {
-                state.task_dialog_host = self.task_dialog_host.clone();
-            }
             state
         })
     }
@@ -254,11 +240,7 @@ impl LoadedOrgs {
         for guest in self.guests.iter_mut().filter(|guest| guest.open.is_none()) {
             let store = guest.state.read(cx).store.clone();
             let mut open = opener.open(&guest.org.id, store);
-            if let Some(events) = SessionEvents::new(
-                open.events.take(),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                self.setup.browser.clone(),
-            ) {
+            if let Some(events) = SessionEvents::new(open.events.take()) {
                 events.forward(guest.state.clone(), cx);
             }
             guest.open = Some(open);
@@ -498,10 +480,6 @@ mod tests {
             mode,
             database: None,
             start_org: Some(guest.clone()),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            browser: None,
-            #[cfg(windows)]
-            task_dialog_host: None,
         };
         let orgs = cx.update(|cx| install(home.clone(), setup, cx));
         cx.run_until_parked();

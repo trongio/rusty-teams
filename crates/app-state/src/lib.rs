@@ -5,7 +5,6 @@ pub mod agents;
 pub mod app_state;
 pub mod backend;
 pub mod banner_image;
-pub mod browser_control;
 pub mod browser_sign_in;
 pub mod caldav_credentials;
 pub mod caldav_sync;

@@ -13,7 +13,6 @@ use teams_core::{
 };
 
 use crate::backend::{BackendEvent, ConnectionState, Engine, LiveState};
-use crate::browser_control::BrowserControl;
 use crate::browser_sign_in::BrowserSignInState;
 use crate::call::{ActiveCall, CallLauncher, CallMedia, MissedCall, Rings};
 use crate::card_state::{CardState, TaskDialogState};
@@ -152,13 +151,8 @@ impl Mode {
 }
 
 pub struct AppState {
-    /// The account whose session this state shows: its folders, browser and keyring entries.
+    /// The account whose session this state shows: its folders and keyring entries.
     pub account: Account,
-    /// The session's managed sign-in browser on Linux and macOS.
-    pub browser: Option<Arc<dyn BrowserControl>>,
-    /// The session's WebView2 sign-in host, which also hosts task module dialogs.
-    #[cfg(windows)]
-    pub task_dialog_host: Option<Arc<webview::WebViewTransport>>,
     /// One relaunch per session: the sync and realtime loops can both ask for one before
     /// `cx.quit()` runs, and two children would race for the same WebView2 profile.
     relaunching: bool,
@@ -187,6 +181,7 @@ pub struct AppState {
     pub connection: ConnectionState,
     pub browser_sign_in: BrowserSignInState,
     pub sign_in_host: Option<String>,
+    pub personal_sign_in: Option<(Arc<session::PersonalClient>, session::PersonalSignIn)>,
     pub live: LiveState,
     pub last_sync: Option<DateTime<Utc>>,
     pub mode: Mode,
@@ -445,9 +440,6 @@ impl AppState {
         let regional_prefs = crate::regional_format::load_regional_prefs(&store);
         let mut state = AppState {
             account: Account::default(),
-            browser: None,
-            #[cfg(windows)]
-            task_dialog_host: None,
             relaunching: false,
             store,
             engine: None,
@@ -471,6 +463,7 @@ impl AppState {
             },
             browser_sign_in: BrowserSignInState::Idle,
             sign_in_host: None,
+            personal_sign_in: None,
             live: LiveState::Off,
             last_sync: None,
             mode,
@@ -2130,6 +2123,11 @@ impl AppState {
                 cx.emit(AppEvent::Status);
                 cx.notify();
             }
+            BackendEvent::PersonalSignIn(client, sign_in) => {
+                self.personal_sign_in = Some((client, sign_in));
+                self.refresh_connection_banner(cx);
+                cx.emit(AppEvent::Status);
+            }
             BackendEvent::SignInHost(host) => {
                 if host != self.sign_in_host {
                     self.sign_in_host = host;
@@ -2376,7 +2374,7 @@ impl AppState {
         self.relaunch_process(cx, "switch account");
     }
 
-    /// Stops the managed browser, then re-execs this binary. The next process reads whatever
+    /// Re-execs this binary. The next process reads whatever
     /// [`app_base::account_context::AccountContext`] is on disk now (already updated by the
     /// caller before this runs). Argv keeps only the account flag instead of threading the
     /// target context through it.
@@ -2384,9 +2382,6 @@ impl AppState {
         let Ok(executable) = std::env::current_exe() else {
             return;
         };
-        if let Some(browser) = &self.browser {
-            browser.stop();
-        }
         let mut command = std::process::Command::new(executable);
         command.args(store::account::process().arguments()).env(
             app_base::updater::RELAUNCH_ENV,
