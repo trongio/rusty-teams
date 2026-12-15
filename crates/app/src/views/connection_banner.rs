@@ -6,7 +6,7 @@ use gpui_kit::*;
 use super::widgets::icon;
 use crate::connection_banner::BannerText;
 use crate::theme;
-use app_ui_kit::layout::{ISLAND_GAP, RAIL_WIDTH};
+use app_ui_kit::layout::ISLAND_GAP;
 
 const BANNER_HEIGHT: f32 = 32.;
 const BANNER_TEXT_SIZE: f32 = 12.;
@@ -14,6 +14,7 @@ const BANNER_ICON_SIZE: f32 = 14.;
 
 pub fn render_connection_banner(
     banner: BannerText,
+    left: f32,
     on_retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_leave: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -22,7 +23,7 @@ pub fn render_connection_banner(
         .debug_selector(|| "shell/connection-banner".into())
         .flex_none()
         .h(px(BANNER_HEIGHT))
-        .ml(px(RAIL_WIDTH))
+        .ml(px(left))
         .mr(px(ISLAND_GAP))
         .mb(px(ISLAND_GAP))
         .px(px(12.))

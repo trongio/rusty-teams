@@ -79,6 +79,9 @@ impl ConversationView {
     }
 
     pub(super) fn copilot_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.app.read(cx).show_copilot {
+            return None;
+        }
         self.copilot_chat_id()?;
         let open = self.copilot.open;
         let local = crate::agents::local_writer(cx).is_some();

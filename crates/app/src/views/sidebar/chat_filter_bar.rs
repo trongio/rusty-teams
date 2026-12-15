@@ -25,6 +25,14 @@ const PILL_HEIGHT: f32 = 24.;
 const SIDE_INSET: f32 = 16.;
 
 impl SidebarView {
+    fn filter_icon(&self, cx: &App) -> IconName {
+        if self.state.read(cx).filter_search_icon {
+            IconName::Search
+        } else {
+            IconName::Funnel
+        }
+    }
+
     pub fn toggle_filter_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != SidebarTab::Chats {
             self.open_tab(SidebarTab::Chats, cx);
@@ -121,7 +129,7 @@ impl SidebarView {
                 Tooltip::new(tr_args("sidebar.filter.show_shortcut", &args)).build(window, cx)
             })
             .child(icon(
-                IconName::Funnel,
+                self.filter_icon(cx),
                 16.,
                 if active {
                     theme::accent_text()
@@ -165,7 +173,7 @@ impl SidebarView {
                 this.close_filter_box(window, cx);
                 cx.stop_propagation();
             }))
-            .child(icon(IconName::Funnel, 14., theme::text_muted()))
+            .child(icon(self.filter_icon(cx), 14., theme::text_muted()))
             .child(
                 div()
                     .flex_1()

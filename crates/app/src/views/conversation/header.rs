@@ -16,7 +16,7 @@ use crate::app_state::Selection;
 use crate::data::{is_one_on_one, one_on_one_bot, others};
 use crate::sidebar_model::{AvatarSpec, Face, group_picture};
 use crate::theme;
-use app_ui_kit::layout::{ISLAND_GAP, RAIL_WIDTH};
+use app_ui_kit::layout::ISLAND_GAP;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{button::Button, h_flex, v_flex};
 use teams_core::is_notes_chat;
@@ -71,8 +71,9 @@ impl ConversationView {
             width if width > 0. => width,
             _ => {
                 let window_width = f32::from(window.viewport_size().width);
-                let list_width = self.app.read(cx).chat_list_width.shown(window_width);
-                window_width - RAIL_WIDTH - list_width - 2. * ISLAND_GAP
+                let state = self.app.read(cx);
+                let list_width = state.chat_list_width.shown(window_width);
+                window_width - state.rail_width() - list_width - 2. * ISLAND_GAP
             }
         }
     }

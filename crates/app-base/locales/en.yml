@@ -283,6 +283,8 @@ settings:
     color_scheme: Color scheme
     color_scheme_detail: The colors to use for Rusty Teams
     theme: Theme
+    rail: Show the app bar
+    rail_detail: "Activity, Chat and the other pages at the left edge. When this is off, they are small buttons at the top right."
     theme_detail: The theme to use for Teams
     theme_follow_os: Follow operating system theme
     theme_light: Light
@@ -316,6 +318,12 @@ settings:
     message_actions: Show message actions on right click
     actions_beside: Show message actions beside the message
     muted_section: Show muted items in their own section
+    quick_views: Show Quick views
+    quick_views_detail: "Mentions, Drafts and Saved above the chat list."
+    favorites: Show Favorites
+    favorites_detail: "When this is off, your favorite chats are listed with the other chats. They stay favorites."
+    search_icon: Show the chat filter as a search icon
+    search_icon_detail: "The button above the chat list shows a magnifying glass instead of a funnel."
     enter_to: "When writing a message, press Enter to"
     markdown: Format messages using mark-down
     markdown_detail: "Use mark-down language to define the structure and appearance of messages. Your formatting will take effect once you send your message. When this is on, the formatting options menu won't be visible."
@@ -323,6 +331,8 @@ settings:
     enter_detail: "This setting doesn't apply when message formatting is active."
     message_actions_detail: "Reactions and More options appear when you right click a message instead of when you point at it."
     actions_beside_detail: "They cover no other message there. When this is off, or there is no room, they appear above or below the message."
+    copilot_button: Show the Copilot button
+    copilot_button_detail: "The button that opens Copilot beside a chat, in the chat's header."
     read_from_account: "Read from your Teams account"
     read_receipts_detail: "Let people know when you've seen their messages and know when they've seen yours. Close and reopen any chat windows for the setting to take effect in those chats."
   calls:

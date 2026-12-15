@@ -972,7 +972,7 @@ impl<M: InputModeKind> TextElement<M> {
                     };
                     let block_bounds = Bounds::from_corners(
                         origin + point(px(0.), top),
-                        origin + point(width, bottom),
+                        origin + point(width, bottom + decoration.padding_bottom()),
                     );
                     let corner = match decoration.style() {
                         RangeDecorationStyle::Bar => px(0.),

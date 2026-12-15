@@ -264,6 +264,14 @@ pub struct AppState {
     pub actions_on_right_click: bool,
     /// The message toolbar sits next to the bubble instead of above it.
     pub actions_beside: bool,
+    /// The Copilot button in a chat's header.
+    pub show_copilot: bool,
+    /// The chat list's filter button shows a magnifying glass instead of a funnel.
+    pub filter_search_icon: bool,
+    /// The app bar at the left edge; hidden, its buttons are in the title bar.
+    pub show_rail: bool,
+    /// Mentions, Drafts and Saved above the chat list.
+    pub show_quick_views: bool,
     pub channel_post_order: crate::chat_settings_actions::ChannelPostOrder,
     pub demo_chat_desktop: HashMap<String, teams_core::DesktopNotifications>,
     pub call_share_motion: bool,
@@ -411,6 +419,10 @@ impl AppState {
         let actions_on_right_click =
             crate::chat_settings_actions::stored_actions_on_right_click(&store);
         let actions_beside = crate::chat_settings_actions::stored_actions_beside(&store);
+        let show_copilot = crate::chat_settings_actions::stored_copilot_button(&store);
+        let filter_search_icon = crate::chat_settings_actions::stored_search_icon(&store);
+        let show_rail = crate::chat_settings_actions::stored_rail(&store);
+        let show_quick_views = crate::chat_settings_actions::stored_quick_views(&store);
         let channel_post_order = crate::chat_settings_actions::stored_channel_post_order(&store);
         let calendar_prefs = crate::call::calendar_prefs::load_calendar_prefs(&store);
         let regional_prefs = crate::regional_format::load_regional_prefs(&store);
@@ -517,6 +529,10 @@ impl AppState {
             markdown_mode,
             actions_on_right_click,
             actions_beside,
+            show_copilot,
+            filter_search_icon,
+            show_rail,
+            show_quick_views,
             channel_post_order,
             demo_chat_desktop: HashMap::new(),
             call_share_motion: false,
@@ -816,6 +832,8 @@ impl AppState {
     }
 
     fn reload_directory_without_unread(&mut self) -> bool {
+        self.directory.hide_favorites =
+            !crate::chat_settings_actions::stored_favorites(&self.store);
         self.directory.me = data::me(&self.store);
         self.own_email = self
             .store

@@ -36,6 +36,7 @@ pub struct RangeDecoration {
     color: Option<Hsla>,
     border: Option<Hsla>,
     radius: Pixels,
+    padding_bottom: Pixels,
 }
 
 impl RangeDecoration {
@@ -47,6 +48,7 @@ impl RangeDecoration {
             color: None,
             border: None,
             radius: px(0.),
+            padding_bottom: px(0.),
         }
     }
 
@@ -87,6 +89,17 @@ impl RangeDecoration {
     pub fn with_radius(mut self, radius: Pixels) -> Self {
         self.radius = radius;
         self
+    }
+
+    /// Lets a [`RangeDecorationStyle::Block`] reach below its last line. Paint only: the text
+    /// does not move, and the input needs that much room under its last line.
+    pub fn with_padding_bottom(mut self, padding: Pixels) -> Self {
+        self.padding_bottom = padding;
+        self
+    }
+
+    pub fn padding_bottom(&self) -> Pixels {
+        self.padding_bottom
     }
 
     pub fn border(&self) -> Option<Hsla> {

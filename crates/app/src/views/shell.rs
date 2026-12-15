@@ -1366,6 +1366,7 @@ impl AppShell {
             .list_drag
             .map_or(self.state.read(cx).chat_list_width, |drag| drag.width)
             .shown(window_width);
+        let show_rail = self.state.read(cx).show_rail;
         let islands = h_flex()
             .debug_selector(|| "shell/islands".into())
             .flex_1()
@@ -1374,19 +1375,23 @@ impl AppShell {
             .when(show_sidebar, |islands| islands.gap(px(ISLAND_GAP)))
             .pr(px(ISLAND_GAP))
             .pb(px(ISLAND_GAP))
-            .child(h_flex().h_full().flex_none().child(self.rail.clone()).when(
-                show_sidebar,
-                |group| {
-                    group.child(
-                        self.sidebar.clone().cached(
-                            StyleRefinement::default()
-                                .w(px(list_width))
-                                .h_full()
-                                .flex_none(),
-                        ),
-                    )
-                },
-            ))
+            .when(!show_rail, |islands| islands.pl(px(ISLAND_GAP)))
+            .child(
+                h_flex()
+                    .h_full()
+                    .flex_none()
+                    .when(show_rail, |group| group.child(self.rail.clone()))
+                    .when(show_sidebar, |group| {
+                        group.child(
+                            self.sidebar.clone().cached(
+                                StyleRefinement::default()
+                                    .w(px(list_width))
+                                    .h_full()
+                                    .flex_none(),
+                            ),
+                        )
+                    }),
+            )
             .child(match () {
                 _ if calls_open => self
                     .calls_page
@@ -1484,6 +1489,7 @@ impl Render for AppShell {
             .map(|banner| {
                 render_connection_banner(
                     banner,
+                    self.state.read(cx).rail_width(),
                     cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |state, _| {
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1523,6 +1529,7 @@ impl Render for AppShell {
                     &self.update,
                     cx.listener(|this, _, _, cx| this.restart_into_update(cx)),
                 ),
+                (!state.show_rail).then(|| self.rail.clone().into_any_element()),
                 Some(settings_more_button(&self.state)),
                 own_status_button(&self.state, state),
             ]

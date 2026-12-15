@@ -1,7 +1,9 @@
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::rows::{Choice, ROW_INSET, caption, control_row, radio, select_with_width, titled};
+use super::rows::{
+    Choice, ROW_INSET, caption, control_row, radio, select_with_width, titled, toggle_row,
+};
 use crate::active_appearance;
 use crate::active_locale;
 use crate::app_state::AppState;
@@ -28,6 +30,7 @@ fn language_label(pref: LocalePreference) -> String {
 
 pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
     let current = active_appearance::current(cx);
+    let (rail_app, show_rail) = (app.clone(), app.read(cx).show_rail);
     let locale_pref = active_locale::current_preference(cx);
     let mut preferences = vec![LocalePreference::Auto];
     preferences.extend(
@@ -97,6 +100,18 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                 theme_choices,
             ),
         ))
+        .child(
+            toggle_row(
+                "settings-rail",
+                tr("settings.appearance.rail"),
+                tr("settings.appearance.rail_detail"),
+                theme::text_muted(),
+                show_rail,
+            )
+            .on_click(move |_, _, cx| {
+                rail_app.update(cx, |state, cx| state.set_show_rail(!show_rail, cx))
+            }),
+        )
         .child(choice_group(
             tr("settings.appearance.color_scheme"),
             tr("settings.appearance.color_scheme_detail"),

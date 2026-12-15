@@ -283,6 +283,8 @@ settings:
     color_scheme: Farbschema
     color_scheme_detail: Die Farben für Rusty Teams
     theme: Design
+    rail: App-Leiste anzeigen
+    rail_detail: "Aktivität, Chat und die anderen Seiten am linken Rand. Ist dies aus, sind sie kleine Schaltflächen oben rechts."
     theme_detail: Das Design für Teams
     theme_follow_os: Systemdesign folgen
     theme_light: Hell
@@ -316,6 +318,12 @@ settings:
     message_actions: Nachrichtenaktionen per Rechtsklick anzeigen
     actions_beside: Nachrichtenaktionen neben der Nachricht anzeigen
     muted_section: Stummgeschaltete Einträge in eigenem Abschnitt anzeigen
+    quick_views: Schnellansichten anzeigen
+    quick_views_detail: "Erwähnungen, Entwürfe und Gespeichertes über der Chatliste."
+    favorites: Favoriten anzeigen
+    favorites_detail: "Ist dies aus, stehen die Favoriten bei den anderen Chats. Sie bleiben Favoriten."
+    search_icon: Chatfilter als Suchsymbol anzeigen
+    search_icon_detail: "Die Schaltfläche über der Chatliste zeigt eine Lupe statt eines Trichters."
     enter_to: Beim Schreiben einer Nachricht führt Eingabetaste zu
     markdown: Nachrichten mit Mark-down formatieren
     markdown_detail: "Verwenden Sie Mark-down, um Struktur und Darstellung von Nachrichten festzulegen. Die Formatierung gilt nach dem Senden. Ist diese Option aktiv, ist das Formatierungsmenü ausgeblendet."
@@ -323,6 +331,8 @@ settings:
     enter_detail: "Diese Einstellung gilt nicht, wenn die Nachrichtenformatierung aktiv ist."
     message_actions_detail: "Reaktionen und weitere Optionen erscheinen beim Rechtsklick auf eine Nachricht statt beim Zeigen darauf."
     actions_beside_detail: "Dort verdecken sie keine andere Nachricht. Ist dies aus oder kein Platz, erscheinen sie über oder unter der Nachricht."
+    copilot_button: Copilot-Schaltfläche anzeigen
+    copilot_button_detail: "Die Schaltfläche in der Kopfzeile eines Chats, die Copilot daneben öffnet."
     read_from_account: "Aus Ihrem Teams-Konto gelesen"
     read_receipts_detail: "Zeigen Sie anderen, wann Sie ihre Nachrichten gesehen haben, und erfahren Sie, wann sie Ihre gesehen haben. Schliessen und öffnen Sie Chatfenster erneut, damit die Einstellung in diesen Chats gilt."
   calls:

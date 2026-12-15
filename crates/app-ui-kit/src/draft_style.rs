@@ -15,6 +15,10 @@ const QUOTE_BAR_WIDTH: f32 = 3.;
 const QUOTE_INDENT: f32 = 12.;
 /// Room before code lines: the line numbers sit in it.
 pub const CODE_INDENT: f32 = 36.;
+/// Room under the last line of a code block.
+pub const CODE_BOTTOM_PADDING: f32 = 6.;
+/// The same with text below, which the frame must not touch.
+const CODE_PADDING_ABOVE_TEXT: f32 = 2.;
 const LIST_LEVEL_INDENT: f32 = 18.;
 const LIST_CONTINUATION_INDENT: f32 = 14.;
 const HEADING_SCALES: [f32; 3] = [1.6, 1.35, 1.15];
@@ -275,7 +279,12 @@ pub fn draft_style(draft: &Draft, mono: SharedString) -> DraftStyle {
                     .with_style(RangeDecorationStyle::Block)
                     .with_color(theme::code_surface())
                     .with_border(theme::code_frame())
-                    .with_radius(px(CODE_BLOCK_RADIUS)),
+                    .with_radius(px(CODE_BLOCK_RADIUS))
+                    .with_padding_bottom(px(if run_end == draft.lines().len() {
+                        CODE_BOTTOM_PADDING
+                    } else {
+                        CODE_PADDING_ABOVE_TEXT
+                    })),
             ),
             _ => None,
         };

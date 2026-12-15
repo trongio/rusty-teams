@@ -452,6 +452,7 @@ pub fn build_sections(input: &SectionInput<'_>) -> Vec<Section> {
         .iter()
         .map(|folder| {
             let (kind, name) = match folder.kind {
+                FolderKind::Favorites if input.directory.hide_favorites => return None,
                 FolderKind::Favorites => (
                     SectionKind::Favorites,
                     if folder.name.trim().is_empty() {
@@ -1379,6 +1380,27 @@ mod tests {
         let collapsed: HashSet<String> = ["todo".to_owned()].into();
         let sections = build_sections(&input(&[], &directory, &collapsed));
         assert!(!sections[0].show_empty_hint);
+    }
+
+    #[test]
+    fn hidden_favorites_are_listed_with_the_other_chats() {
+        let chats = vec![chat("a", "group", false), chat("b", "group", false)];
+        let mut directory = Directory {
+            folders: vec![folder("fav", FolderKind::Favorites, &["b"])],
+            ..Default::default()
+        };
+        let kinds = |directory: &Directory| {
+            build_sections(&input(&chats, directory, &HashSet::new()))
+                .into_iter()
+                .map(|section| (section.kind, section.items.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&directory),
+            [(SectionKind::Favorites, 1), (SectionKind::Others, 1)]
+        );
+        directory.hide_favorites = true;
+        assert_eq!(kinds(&directory), [(SectionKind::Others, 2)]);
     }
 
     #[test]

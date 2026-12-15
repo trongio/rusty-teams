@@ -58,3 +58,4 @@ Upstream: crates.io `gpui-base 0.7.1` (git `87d10ae5`, `crates/base`). Wired in 
 4. `git apply -3 /tmp/gpui-base.patch`, fix conflicts.
 5. `cargo test --manifest-path vendor/gpui-base/Cargo.toml --lib -- input` and `cargo build -p app`; `Cargo.lock` must show `gpui-base` without `source`.
 6. Delete this folder and the `[patch]` entry once upstream ships the features.
+- `RangeDecoration::with_padding_bottom`: a `Block` can reach below its last line (paint only), for the room under a code block in the composer.

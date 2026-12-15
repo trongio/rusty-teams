@@ -28,6 +28,11 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
     let actions_on_right_click = state.actions_on_right_click;
     let actions_beside = state.actions_beside;
     let beside_app = app.clone();
+    let show_quick_views = state.show_quick_views;
+    let show_favorites = !state.directory.hide_favorites;
+    let (copilot_app, show_copilot) = (app.clone(), state.show_copilot);
+    let search_icon = state.filter_search_icon;
+    let (quick_views_app, favorites_app, search_icon_app) = (app.clone(), app.clone(), app.clone());
     let channel_post_order = state.channel_post_order;
     let (section_app, markdown_app, receipts_app, actions_app) =
         (app.clone(), app.clone(), app.clone(), app.clone());
@@ -54,6 +59,48 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             .on_click(move |_, _, cx| {
                 section_app.update(cx, |state, cx| {
                     state.set_chat_section(ChatSection::Muted, !muted_section, cx)
+                })
+            }),
+        )
+        .child(
+            toggle_row(
+                "settings-quick-views",
+                tr("settings.chats.quick_views"),
+                tr("settings.chats.quick_views_detail"),
+                theme::text_muted(),
+                show_quick_views,
+            )
+            .on_click(move |_, _, cx| {
+                quick_views_app.update(cx, |state, cx| {
+                    state.set_show_quick_views(!show_quick_views, cx)
+                })
+            }),
+        )
+        .child(
+            toggle_row(
+                "settings-favorites",
+                tr("settings.chats.favorites"),
+                tr("settings.chats.favorites_detail"),
+                theme::text_muted(),
+                show_favorites,
+            )
+            .on_click(move |_, _, cx| {
+                favorites_app.update(cx, |state, cx| {
+                    state.set_show_favorites(!show_favorites, cx)
+                })
+            }),
+        )
+        .child(
+            toggle_row(
+                "settings-filter-search-icon",
+                tr("settings.chats.search_icon"),
+                tr("settings.chats.search_icon_detail"),
+                theme::text_muted(),
+                search_icon,
+            )
+            .on_click(move |_, _, cx| {
+                search_icon_app.update(cx, |state, cx| {
+                    state.set_filter_search_icon(!search_icon, cx)
                 })
             }),
         )
@@ -128,6 +175,18 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                 beside_app.update(cx, |state, cx| {
                     state.set_actions_beside(!actions_beside, cx)
                 })
+            }),
+        )
+        .child(
+            toggle_row(
+                "settings-copilot-button",
+                tr("settings.chats.copilot_button"),
+                tr("settings.chats.copilot_button_detail"),
+                theme::text_muted(),
+                show_copilot,
+            )
+            .on_click(move |_, _, cx| {
+                copilot_app.update(cx, |state, cx| state.set_show_copilot(!show_copilot, cx))
             }),
         )
         .child(

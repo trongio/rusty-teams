@@ -12,6 +12,11 @@ use crate::runtime;
 const META_MARKDOWN_MODE: &str = "compose.markdown_mode";
 const META_ACTIONS_ON_RIGHT_CLICK: &str = "chat.message_actions_on_right_click";
 const META_ACTIONS_BESIDE: &str = "chat.message_actions_beside";
+const META_RAIL: &str = "appearance.rail";
+const META_COPILOT_BUTTON: &str = "chat.copilot_button";
+const META_SEARCH_ICON: &str = "chat_list.search_icon";
+const META_QUICK_VIEWS: &str = "chat_list.quick_views";
+const META_FAVORITES: &str = "chat_list.favorites";
 const META_CHANNEL_POST_ORDER: &str = "chat.channel_post_order";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,6 +53,30 @@ pub fn stored_actions_on_right_click(store: &Store) -> bool {
         .flatten()
         .as_deref()
         == Some("true")
+}
+
+/// On unless turned off.
+pub fn stored_rail(store: &Store) -> bool {
+    store.meta(META_RAIL).ok().flatten().as_deref() != Some("false")
+}
+
+/// On unless turned off.
+pub fn stored_copilot_button(store: &Store) -> bool {
+    store.meta(META_COPILOT_BUTTON).ok().flatten().as_deref() != Some("false")
+}
+
+pub fn stored_search_icon(store: &Store) -> bool {
+    store.meta(META_SEARCH_ICON).ok().flatten().as_deref() == Some("true")
+}
+
+/// On unless turned off.
+pub fn stored_quick_views(store: &Store) -> bool {
+    store.meta(META_QUICK_VIEWS).ok().flatten().as_deref() != Some("false")
+}
+
+/// On unless turned off.
+pub fn stored_favorites(store: &Store) -> bool {
+    store.meta(META_FAVORITES).ok().flatten().as_deref() != Some("false")
 }
 
 /// On unless turned off.
@@ -143,6 +172,62 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn set_show_copilot(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.show_copilot = shown;
+        let _ = self
+            .store
+            .set_meta(META_COPILOT_BUTTON, if shown { "true" } else { "false" });
+        cx.emit(AppEvent::ChatSettings);
+        cx.notify();
+    }
+
+    /// Only the look of the filter button changes.
+    pub fn set_filter_search_icon(&mut self, search: bool, cx: &mut Context<Self>) {
+        self.filter_search_icon = search;
+        let _ = self
+            .store
+            .set_meta(META_SEARCH_ICON, if search { "true" } else { "false" });
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub fn set_show_rail(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.show_rail = shown;
+        let _ = self
+            .store
+            .set_meta(META_RAIL, if shown { "true" } else { "false" });
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    /// What the app bar takes from the window's width; hidden, the islands keep their margin.
+    pub fn rail_width(&self) -> f32 {
+        if self.show_rail {
+            app_ui_kit::layout::RAIL_WIDTH
+        } else {
+            app_ui_kit::layout::ISLAND_GAP
+        }
+    }
+
+    /// Only this app hides the sections; the account keeps its Favorites.
+    pub fn set_show_quick_views(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.show_quick_views = shown;
+        let _ = self
+            .store
+            .set_meta(META_QUICK_VIEWS, if shown { "true" } else { "false" });
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub fn set_show_favorites(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.directory.hide_favorites = !shown;
+        let _ = self
+            .store
+            .set_meta(META_FAVORITES, if shown { "true" } else { "false" });
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
     pub fn set_actions_beside(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.actions_beside = enabled;
         let _ = self
@@ -234,6 +319,15 @@ mod tests {
         assert!(!stored_actions_on_right_click(&store));
         store.set_meta(META_ACTIONS_ON_RIGHT_CLICK, "true").unwrap();
         assert!(stored_actions_on_right_click(&store));
+    }
+
+    #[test]
+    fn the_chat_list_sections_show_until_turned_off() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(stored_quick_views(&store) && stored_favorites(&store));
+        store.set_meta(META_QUICK_VIEWS, "false").unwrap();
+        store.set_meta(META_FAVORITES, "false").unwrap();
+        assert!(!stored_quick_views(&store) && !stored_favorites(&store));
     }
 
     #[test]

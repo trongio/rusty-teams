@@ -1387,7 +1387,11 @@ impl SidebarView {
             y += ROW_HEIGHT;
         }
         if !self.chat_filter.is_active() {
-            let (quick_views, quick_height) = self.quick_views_section(cx);
+            let (quick_views, quick_height) = if self.state.read(cx).show_quick_views {
+                self.quick_views_section(cx)
+            } else {
+                (div(), 0.)
+            };
             list = list.child(quick_views);
             y += quick_height;
         }

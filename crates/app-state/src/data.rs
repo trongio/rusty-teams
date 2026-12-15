@@ -127,6 +127,8 @@ pub struct ImageEntry {
 #[derive(Default)]
 pub struct Directory {
     pub me: Option<Person>,
+    /// The Favorites section is turned off; its chats are listed with the others.
+    pub hide_favorites: bool,
     pub folders: Vec<FolderInfo>,
     pub section_settings: ChatSectionSettings,
     pub pinned_channels: Vec<String>,

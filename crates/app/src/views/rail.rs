@@ -1,5 +1,5 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{tooltip::Tooltip, v_flex};
+use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -16,6 +16,8 @@ use app_ui_kit::layout::{RAIL_ITEM_WIDTH, RAIL_WIDTH};
 
 const ITEM_HEIGHT: f32 = 52.;
 const ICON_SIZE: f32 = 20.;
+const TITLE_ITEM_SIZE: f32 = 32.;
+const TITLE_ICON_SIZE: f32 = 17.;
 const LABEL_INSET: f32 = 2.;
 const LABEL_HEIGHT: f32 = 12.;
 
@@ -212,6 +214,35 @@ impl RailView {
             .into_any_element()
     }
 
+    /// The item in the title bar while the app bar is hidden: no label, the tooltip names it.
+    fn title_item(&self, item: &RailItem, active: bool) -> AnyElement {
+        let tab = item.tab;
+        let (sidebar, tooltip) = (self.sidebar.clone(), tooltip_text(item));
+        div()
+            .id(SharedString::from(format!("title-rail-{}", item.label)))
+            .relative()
+            .size(px(TITLE_ITEM_SIZE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .when(active, |button| button.bg(theme::surface_raised()))
+            .hover(|button| button.bg(theme::row_hover()))
+            .child(if active {
+                filled_icon(item.icon, TITLE_ICON_SIZE, theme::accent_text())
+            } else {
+                icon(item.icon, TITLE_ICON_SIZE, theme::text_muted())
+            })
+            .children(title_badge(item.badge))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                sidebar.update(cx, |sidebar, cx| sidebar.open_tab(tab, cx));
+            })
+            .into_any_element()
+    }
+
     fn agents_running(&self, cx: &App) -> Option<usize> {
         let runs = self.runs.as_ref()?;
         crate::agents::agents_enabled(cx).then(|| runs.read(cx).running_count())
@@ -250,6 +281,25 @@ fn badge(badge: RailBadge) -> Option<Div> {
     })
 }
 
+fn title_badge(badge: RailBadge) -> Option<Div> {
+    Some(match badge {
+        RailBadge::None => return None,
+        RailBadge::Dot => div()
+            .absolute()
+            .top(px(3.))
+            .right(px(3.))
+            .size(px(7.))
+            .rounded_full()
+            .bg(theme::accent()),
+        RailBadge::Count(count) => {
+            badge_pill(count, RAIL_BADGE, theme::accent(), theme::on_accent())
+                .absolute()
+                .top(px(0.))
+                .right(px(0.))
+        }
+    })
+}
+
 impl Render for RailView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.sidebar.read(cx).tab();
@@ -281,6 +331,17 @@ impl Render for RailView {
             calls,
             agents,
         );
+        if !self.state.read(cx).show_rail {
+            return h_flex()
+                .debug_selector(|| "shell/title-bar/rail".into())
+                .flex_none()
+                .gap(px(4.))
+                .children(
+                    items
+                        .iter()
+                        .map(|item| self.title_item(item, item.tab == active)),
+                );
+        }
         v_flex()
             .debug_selector(|| "shell/islands/rail".into())
             .w(px(RAIL_WIDTH))
