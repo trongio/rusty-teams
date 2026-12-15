@@ -262,6 +262,8 @@ pub struct AppState {
     pub chat_settings: teams_core::ChatSettingsDocument,
     pub markdown_mode: bool,
     pub actions_on_right_click: bool,
+    /// The message toolbar sits next to the bubble instead of above it.
+    pub actions_beside: bool,
     pub channel_post_order: crate::chat_settings_actions::ChannelPostOrder,
     pub demo_chat_desktop: HashMap<String, teams_core::DesktopNotifications>,
     pub call_share_motion: bool,
@@ -408,6 +410,7 @@ impl AppState {
         let markdown_mode = crate::chat_settings_actions::stored_markdown_mode(&store);
         let actions_on_right_click =
             crate::chat_settings_actions::stored_actions_on_right_click(&store);
+        let actions_beside = crate::chat_settings_actions::stored_actions_beside(&store);
         let channel_post_order = crate::chat_settings_actions::stored_channel_post_order(&store);
         let calendar_prefs = crate::call::calendar_prefs::load_calendar_prefs(&store);
         let regional_prefs = crate::regional_format::load_regional_prefs(&store);
@@ -513,6 +516,7 @@ impl AppState {
             chat_settings,
             markdown_mode,
             actions_on_right_click,
+            actions_beside,
             channel_post_order,
             demo_chat_desktop: HashMap::new(),
             call_share_motion: false,
@@ -926,7 +930,7 @@ impl AppState {
                             let _ = store.upsert_avatar(&store::AvatarRecord {
                                 user_id: key.clone(),
                                 bytes: None,
-                                content_type: "not-found".to_owned(),
+                                content_type: NO_PERSONAL_PICTURE.to_owned(),
                                 fetched_at: chrono::Utc::now(),
                             });
                         }
@@ -1282,7 +1286,11 @@ impl AppState {
                         bytes,
                         store::is_bot_id(user_id),
                     )),
-                    None if record.content_type == "not-found" => Some(data::AvatarState::Missing),
+                    None if record.content_type == NO_PERSONAL_PICTURE
+                        && chrono::Utc::now() - record.fetched_at < NO_PICTURE_LIFETIME =>
+                    {
+                        Some(data::AvatarState::Missing)
+                    }
                     _ => None,
                 })
         } else {
@@ -2202,6 +2210,10 @@ impl AppState {
 
 /// How many cached messages of an opened chat are checked for files without a sharing link.
 const SHARE_LINK_LOOKBACK: usize = 200;
+/// Marks a person without a picture. Rows saved as `not-found` came from a lookup without the
+/// profile's picture address, so they are asked again.
+const NO_PERSONAL_PICTURE: &str = "no-picture";
+const NO_PICTURE_LIFETIME: chrono::TimeDelta = chrono::TimeDelta::days(3);
 const MAX_PERSONAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 fn personal_public_http_client() -> Result<&'static reqwest::Client, String> {

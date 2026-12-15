@@ -1661,6 +1661,7 @@ impl ConversationView {
         let post_followed = self.post_follow(key, cx);
         MessageMenu {
             key: key.to_owned(),
+            beside: state.actions_beside,
             react,
             reply: Some(action(|this, key, window, cx| {
                 this.begin_reply(key, window, cx)

@@ -11,6 +11,7 @@ use crate::runtime;
 
 const META_MARKDOWN_MODE: &str = "compose.markdown_mode";
 const META_ACTIONS_ON_RIGHT_CLICK: &str = "chat.message_actions_on_right_click";
+const META_ACTIONS_BESIDE: &str = "chat.message_actions_beside";
 const META_CHANNEL_POST_ORDER: &str = "chat.channel_post_order";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -47,6 +48,11 @@ pub fn stored_actions_on_right_click(store: &Store) -> bool {
         .flatten()
         .as_deref()
         == Some("true")
+}
+
+/// On unless turned off.
+pub fn stored_actions_beside(store: &Store) -> bool {
+    store.meta(META_ACTIONS_BESIDE).ok().flatten().as_deref() != Some("false")
 }
 
 pub fn stored_channel_post_order(store: &Store) -> ChannelPostOrder {
@@ -137,6 +143,15 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn set_actions_beside(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.actions_beside = enabled;
+        let _ = self
+            .store
+            .set_meta(META_ACTIONS_BESIDE, if enabled { "true" } else { "false" });
+        cx.emit(AppEvent::ChatSettings);
+        cx.notify();
+    }
+
     pub fn set_channel_post_order(&mut self, order: ChannelPostOrder, cx: &mut Context<Self>) {
         if self.channel_post_order == order {
             return;
@@ -219,6 +234,14 @@ mod tests {
         assert!(!stored_actions_on_right_click(&store));
         store.set_meta(META_ACTIONS_ON_RIGHT_CLICK, "true").unwrap();
         assert!(stored_actions_on_right_click(&store));
+    }
+
+    #[test]
+    fn actions_beside_the_message_are_a_local_setting_that_starts_on() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(stored_actions_beside(&store));
+        store.set_meta(META_ACTIONS_BESIDE, "false").unwrap();
+        assert!(!stored_actions_beside(&store));
     }
 
     #[test]

@@ -556,15 +556,15 @@ fn bubble(
         );
     }
     if let Some(menu) = extras.menu {
-        let beside = Beside {
+        let beside = menu.beside.then(|| Beside {
             width: toolbar_width(&menu),
             left_first: own,
-        };
+        });
         element = element.child(placed_toolbar(
-            message_toolbar(menu, true, cx),
+            message_toolbar(menu, beside.is_some(), cx),
             extras.timeline.clone(),
             TOOLBAR_RIGHT_INSET,
-            Some(beside),
+            beside,
         ));
     }
     if let Some(menu) = extras.scheduled_menu {

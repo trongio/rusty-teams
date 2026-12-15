@@ -314,6 +314,7 @@ settings:
     density: Nachrichtendichte
     read_receipts: Lesebestätigungen
     message_actions: Nachrichtenaktionen per Rechtsklick anzeigen
+    actions_beside: Nachrichtenaktionen neben der Nachricht anzeigen
     muted_section: Stummgeschaltete Einträge in eigenem Abschnitt anzeigen
     enter_to: Beim Schreiben einer Nachricht führt Eingabetaste zu
     markdown: Nachrichten mit Mark-down formatieren
@@ -321,6 +322,7 @@ settings:
     density_detail: "Chats verdichten und mehr Nachrichten sehen"
     enter_detail: "Diese Einstellung gilt nicht, wenn die Nachrichtenformatierung aktiv ist."
     message_actions_detail: "Reaktionen und weitere Optionen erscheinen beim Rechtsklick auf eine Nachricht statt beim Zeigen darauf."
+    actions_beside_detail: "Dort verdecken sie keine andere Nachricht. Ist dies aus oder kein Platz, erscheinen sie über oder unter der Nachricht."
     read_from_account: "Aus Ihrem Teams-Konto gelesen"
     read_receipts_detail: "Zeigen Sie anderen, wann Sie ihre Nachrichten gesehen haben, und erfahren Sie, wann sie Ihre gesehen haben. Schliessen und öffnen Sie Chatfenster erneut, damit die Einstellung in diesen Chats gilt."
   calls:

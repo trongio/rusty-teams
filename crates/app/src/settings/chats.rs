@@ -26,6 +26,8 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
     let settings = state.account_chat_settings();
     let markdown_mode = state.markdown_mode;
     let actions_on_right_click = state.actions_on_right_click;
+    let actions_beside = state.actions_beside;
+    let beside_app = app.clone();
     let channel_post_order = state.channel_post_order;
     let (section_app, markdown_app, receipts_app, actions_app) =
         (app.clone(), app.clone(), app.clone(), app.clone());
@@ -111,6 +113,20 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             .on_click(move |_, _, cx| {
                 actions_app.update(cx, |state, cx| {
                     state.set_actions_on_right_click(!actions_on_right_click, cx)
+                })
+            }),
+        )
+        .child(
+            toggle_row(
+                "settings-actions-beside",
+                tr("settings.chats.actions_beside"),
+                tr("settings.chats.actions_beside_detail"),
+                theme::text_muted(),
+                actions_beside,
+            )
+            .on_click(move |_, _, cx| {
+                beside_app.update(cx, |state, cx| {
+                    state.set_actions_beside(!actions_beside, cx)
                 })
             }),
         )

@@ -44,6 +44,8 @@ pub struct DelegateEntry {
 
 pub struct MessageMenu {
     pub key: String,
+    /// The toolbar goes next to a bubble, not above it.
+    pub beside: bool,
     pub react: PickHandler,
     pub reply: Option<Action>,
     pub forward: Option<Action>,
