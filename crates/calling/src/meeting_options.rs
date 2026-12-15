@@ -203,6 +203,7 @@ fn scope() -> Scope {
 }
 
 pub async fn fetch(session: &Session, target: &MeetingTarget) -> Result<MeetingOptions> {
+    crate::wire::work_only(session)?;
     let request = with_headers(Request::get(read_url(target)), "meeting-options-dialog");
     let response = session.send(request, &scope()).await?;
     MeetingOptions::from_response(&response.body).ok_or_else(|| {
@@ -220,6 +221,7 @@ pub fn write_failed(body: &Value) -> bool {
 }
 
 pub async fn write(session: &Session, target: &MeetingTarget, change: &OptionWrite) -> Result<()> {
+    crate::wire::work_only(session)?;
     let mut request = with_headers(
         Request::with_body(Method::Post, write_url(target), change.body()),
         "meeting-options-dialog",

@@ -1397,6 +1397,11 @@ impl AppState {
             .collect()
     }
 
+    /// Teams Free, with an account from outside any organization.
+    pub fn is_personal(&self) -> bool {
+        self.mode.context == app_base::account_context::TeamsContext::Personal
+    }
+
     /// Personal Teams Free has no Graph engine, so Trouter presence writes straight to the
     /// directory with the same value mapping the work path uses.
     fn apply_personal_presence(&mut self, updates: Vec<PresenceUpdate>, cx: &mut Context<Self>) {

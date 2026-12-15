@@ -86,6 +86,7 @@ pub mod voice_high_pass;
 pub mod wav_dump;
 pub mod whiteboard;
 pub(crate) mod win_timer;
+mod wire;
 
 pub use audio_io::AudioMode;
 pub use background::{BackgroundCache, BackgroundChoice, BackgroundPicture, DefaultBackground};
@@ -123,3 +124,4 @@ pub use video_layout::{TileDetail, VideoWant};
 pub use video_quality::VideoQuality;
 pub use video_send::VideoMode;
 pub use whiteboard::ContentShare;
+pub use wire::user_id_of;

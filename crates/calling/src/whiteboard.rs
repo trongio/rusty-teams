@@ -79,6 +79,7 @@ pub async fn fetch_board(
     target: &MeetingTarget,
     meeting_title: &str,
 ) -> Result<String> {
+    crate::wire::work_only(session)?;
     let request = Request {
         method: Method::Get,
         ..Request::get(board_url(target, meeting_title))

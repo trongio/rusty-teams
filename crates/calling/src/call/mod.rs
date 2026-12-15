@@ -413,6 +413,19 @@ impl CallEngine {
         mut control: CallControl,
     ) -> Result<CallReport> {
         let inner = self.inner.as_ref();
+        let plan = match plan {
+            Plan::Outgoing(spec) if inner.session.is_personal() => {
+                let found = crate::wire::personal_spec(&inner.session, spec);
+                match control.until_hangup(found).await {
+                    Ok(spec) => Plan::Outgoing(spec),
+                    Err(_) => {
+                        stop_before_start(&control);
+                        return Ok(CallReport::default());
+                    }
+                }
+            }
+            plan => plan,
+        };
         let _one_call_at_a_time = if options.concurrent {
             None
         } else {

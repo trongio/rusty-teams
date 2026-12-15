@@ -123,7 +123,7 @@ pub(super) async fn prepare(
     live: &mut Live,
     control: &mut CallControl,
 ) -> Result<DriveState> {
-    let own_mri = format!("8:orgid:{}", inner.identity.object_id);
+    let own_mri = inner.identity.mri.clone();
     control.send(CallUpdate::OwnIdentity {
         mri: own_mri.clone(),
     });

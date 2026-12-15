@@ -333,9 +333,7 @@ mod tests {
             ["8:live:old.skype.name", "8:old.skype.name"]
         );
         assert_eq!(possible_mris(".cid.1"), ["8:live:.cid.1"]);
-        let entry = |mri: &str, availability: &str, status: i64| {
-            json!({"mri": mri, "presence": {"availability": availability}, "status": status})
-        };
+        let entry = |mri: &str, availability: &str, status: i64| json!({"mri": mri, "presence": {"availability": availability}, "status": status});
         let entries = existing_accounts(vec![
             entry("8:live:old.skype.name", "Offline", 40401),
             entry("8:old.skype.name", "Available", 20000),

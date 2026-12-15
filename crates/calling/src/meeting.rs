@@ -116,6 +116,7 @@ pub fn live_meeting(thread_id: &str, properties: &Value, now_unix: i64) -> Optio
 }
 
 pub async fn fetch_live_meeting(session: &Session, thread_id: &str) -> Result<Option<LiveMeeting>> {
+    crate::wire::work_only(session)?;
     let url = chatsvc::conversations::thread_url(CHATSVC_REGION, thread_id);
     let response = session.send(Request::get(url), &ic3_scope()).await?;
     let now = std::time::SystemTime::now()

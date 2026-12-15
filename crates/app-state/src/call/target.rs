@@ -12,7 +12,11 @@ pub struct CallPlan {
     pub callees: Vec<(String, String)>,
 }
 
-pub fn plan_for_chat(chat: &ChatRecord, me: Option<&Person>) -> Option<CallPlan> {
+pub fn plan_for_chat(chat: &ChatRecord, me: Option<&Person>, personal: bool) -> Option<CallPlan> {
+    let mri_of = |user_id: String| match personal {
+        true => chatsvc::personal::mri_for_user_id(&user_id),
+        false => format!("{ORGID_PREFIX}{user_id}"),
+    };
     if is_notes_chat(&chat.id)
         || (!is_one_on_one(chat) && !chat.kind.eq_ignore_ascii_case(GROUP_KIND))
     {
@@ -21,7 +25,7 @@ pub fn plan_for_chat(chat: &ChatRecord, me: Option<&Person>) -> Option<CallPlan>
     let callees: Vec<(String, String)> = others(chat, me)
         .into_iter()
         .filter(|(user_id, _)| !user_id.as_deref().is_some_and(is_bot_id))
-        .filter_map(|(user_id, name)| Some((format!("{ORGID_PREFIX}{}", user_id?), name)))
+        .filter_map(|(user_id, name)| Some((mri_of(user_id?), name)))
         .collect();
     let title = match callees.as_slice() {
         [] => return None,
@@ -87,7 +91,7 @@ mod tests {
             "",
             &[(Some("me-id"), "Me"), (Some("bea-id"), "Bea")],
         );
-        let plan = plan_for_chat(&chat, Some(&me())).unwrap();
+        let plan = plan_for_chat(&chat, Some(&me()), false).unwrap();
         assert_eq!(plan.title, "Bea");
         assert_eq!(
             plan.callees,
@@ -106,7 +110,7 @@ mod tests {
                 (Some("cy-id"), "Cy"),
             ],
         );
-        let plan = plan_for_chat(&chat, Some(&me())).unwrap();
+        let plan = plan_for_chat(&chat, Some(&me()), false).unwrap();
         assert_eq!(plan.title, "Retro team");
         assert_eq!(plan.callees.len(), 2);
     }
@@ -114,18 +118,18 @@ mod tests {
     #[test]
     fn meeting_chats_and_chats_without_callable_members_have_no_call_button() {
         let meeting = chat("meeting", "Standup", &[(Some("bea-id"), "Bea")]);
-        assert!(plan_for_chat(&meeting, Some(&me())).is_none());
+        assert!(plan_for_chat(&meeting, Some(&me()), false).is_none());
         let alone = chat("oneOnOne", "Notes", &[(Some("me-id"), "Me")]);
-        assert!(plan_for_chat(&alone, Some(&me())).is_none());
+        assert!(plan_for_chat(&alone, Some(&me()), false).is_none());
         let unknown_ids = chat("group", "Guests", &[(None, "Guest")]);
-        assert!(plan_for_chat(&unknown_ids, Some(&me())).is_none());
+        assert!(plan_for_chat(&unknown_ids, Some(&me()), false).is_none());
     }
 
     #[test]
     fn the_notes_chat_has_no_call_button() {
         let mut notes = chat("oneOnOne", "Me (You)", &[(Some("me-id"), "Me")]);
         notes.id = teams_core::NOTES_CHAT_ID.into();
-        assert!(plan_for_chat(&notes, Some(&me())).is_none());
+        assert!(plan_for_chat(&notes, Some(&me()), false).is_none());
     }
 
     #[test]

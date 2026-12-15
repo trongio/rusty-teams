@@ -72,7 +72,8 @@ pub fn header_call_controls(
         );
     }
     let callable = chat.is_some_and(|chat| {
-        is_echo_chat(chat) || plan_for_chat(chat, state.directory.me.as_ref()).is_some()
+        is_echo_chat(chat)
+            || plan_for_chat(chat, state.directory.me.as_ref(), state.is_personal()).is_some()
     });
     if let Some(chat) = chat.filter(|_| callable) {
         let meet_now = chat.kind == GROUP_KIND && !is_echo_chat(chat);

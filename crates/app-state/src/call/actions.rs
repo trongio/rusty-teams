@@ -275,7 +275,8 @@ impl AppState {
             .chats
             .iter()
             .find(|chat| chat.id == conversation_id);
-        let plan = chat.and_then(|chat| plan_for_chat(chat, self.directory.me.as_ref()));
+        let plan = chat
+            .and_then(|chat| plan_for_chat(chat, self.directory.me.as_ref(), self.is_personal()));
         let Some(plan) = plan else {
             self.raise_notice(
                 app_base::ui_locale::tr("calls.notice.not_callable"),
@@ -303,7 +304,7 @@ impl AppState {
         let user_ids = plan
             .callees
             .iter()
-            .filter_map(|(mri, _)| mri.strip_prefix(ORGID_PREFIX).map(str::to_owned))
+            .filter_map(|(mri, _)| calling::user_id_of(mri).map(str::to_owned))
             .collect();
         self.request_avatars(user_ids, cx);
         let model = CallModel::people(&plan.title, &plan.callees);
@@ -622,7 +623,7 @@ impl AppState {
             other => return other,
         };
         let user_id =
-            |entry: &calling::RosterEntry| entry.mri.strip_prefix(ORGID_PREFIX).map(str::to_owned);
+            |entry: &calling::RosterEntry| calling::user_id_of(&entry.mri).map(str::to_owned);
         let missing: Vec<String> = entries
             .iter()
             .filter(|entry| entry.display_name.is_empty())
@@ -1429,11 +1430,7 @@ impl AppState {
     }
 
     fn push_ring(&mut self, ring: calling::IncomingRing, demo: bool, cx: &mut Context<Self>) {
-        let caller_user_id = ring
-            .caller
-            .mri
-            .strip_prefix(ORGID_PREFIX)
-            .map(str::to_owned);
+        let caller_user_id = calling::user_id_of(&ring.caller.mri).map(str::to_owned);
         self.rings.push(ring, demo, Instant::now());
         if let Some(user_id) = caller_user_id {
             self.request_avatars(vec![user_id], cx);
@@ -1628,7 +1625,7 @@ impl AppState {
     }
 
     fn one_on_one_chat_with_mri(&self, mri: &str) -> Option<String> {
-        self.one_on_one_chat_with(mri.strip_prefix(ORGID_PREFIX)?)
+        self.one_on_one_chat_with(calling::user_id_of(mri)?)
     }
 }
 

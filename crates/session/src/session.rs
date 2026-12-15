@@ -167,6 +167,11 @@ impl Session {
         }
     }
 
+    /// A Teams Free session, whose page holds no work tokens.
+    pub fn is_personal(&self) -> bool {
+        self.config.apps == App::PERSONAL
+    }
+
     /// The tenant set with [`Session::in_tenant`]; `None` is the account's home tenant.
     pub fn tenant(&self) -> Option<&str> {
         self.tenant.as_deref()

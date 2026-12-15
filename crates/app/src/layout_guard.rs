@@ -4641,7 +4641,8 @@ mod frames {
                 .find(|chat| chat.id == IN_MAIN_WINDOW)
                 .expect("the meeting chat");
             let callable =
-                crate::call::plan_for_chat(in_main_window, state.directory.me.as_ref()).is_some();
+                crate::call::plan_for_chat(in_main_window, state.directory.me.as_ref(), false)
+                    .is_some();
             assert!(!callable, "the test needs a chat that cannot be called");
         });
         visual.update(|_, cx| {

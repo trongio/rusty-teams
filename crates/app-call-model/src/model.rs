@@ -30,7 +30,6 @@ use super::view_settings::{CallLayout, ViewSettings};
 
 pub const ECHO_NAME: &str = "Teams echo";
 pub const ECHO_MRI: &str = calling::signaling::ECHO_BOT_MRI;
-const ORGID_PREFIX: &str = "8:orgid:";
 const BOT_PREFIX: &str = "28:";
 const AVATAR_SHARE: f32 = 0.42;
 const MIN_AVATAR: f32 = 32.;
@@ -215,7 +214,7 @@ impl Tile {
     pub fn invited(mri: &str, name: &str) -> Tile {
         Tile {
             mri: mri.to_owned(),
-            user_id: mri.strip_prefix(ORGID_PREFIX).map(str::to_owned),
+            user_id: calling::user_id_of(mri).map(str::to_owned),
             name: name.to_owned(),
             muted: false,
             state: TileState::Invited,
@@ -893,7 +892,7 @@ impl CallModel {
                 None if entry.mri.starts_with(BOT_PREFIX) => {}
                 None => self.tiles.push(Tile {
                     mri: entry.mri.clone(),
-                    user_id: entry.mri.strip_prefix(ORGID_PREFIX).map(str::to_owned),
+                    user_id: calling::user_id_of(&entry.mri).map(str::to_owned),
                     name: entry.display_name.clone(),
                     muted: entry.muted,
                     state,

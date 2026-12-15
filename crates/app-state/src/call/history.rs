@@ -62,7 +62,7 @@ pub fn subline(entry: &CallLogEntry) -> String {
 }
 
 fn user_id_of(mri: &str) -> Option<String> {
-    mri.strip_prefix(ORGID_PREFIX).map(str::to_owned)
+    calling::user_id_of(mri).map(str::to_owned)
 }
 
 fn known_names(chats: &[ChatRecord]) -> HashMap<&str, &str> {

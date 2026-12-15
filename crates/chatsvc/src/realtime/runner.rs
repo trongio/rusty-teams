@@ -31,6 +31,9 @@ const WORK_UA: &str = "ua: 'TeamsCDL'";
 const PERSONAL_UA: &str = "ua: 'SkypeSpaces'";
 const WORK_PLATFORM: &str = "platform: 'chrome'";
 const PERSONAL_PLATFORM: &str = "platform: 'edgeChromium'";
+const NO_RING_CONTEXT: &str = "{context: '', path: state.surl";
+/// Teams Free sends call rings only to endpoints of this context (`pnhContext` of its web client).
+const PERSONAL_RING_CONTEXT: &str = "{context: 'TFL', path: state.surl";
 const STOP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The page worker with this instance's names baked in.
@@ -67,6 +70,9 @@ impl PageScript {
                 .replace(REGISTRATION_CHOICE, "CALLING_REGISTRATION")
                 .replace(WORK_UA, PERSONAL_UA)
                 .replace(WORK_PLATFORM, PERSONAL_PLATFORM);
+            if config.ringable {
+                worker_source = worker_source.replace(NO_RING_CONTEXT, PERSONAL_RING_CONTEXT);
+            }
         }
         PageScript {
             global_name: names.global.clone(),

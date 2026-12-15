@@ -51,12 +51,21 @@ const CALLBACK_SOCKET_WAIT: Duration = Duration::from_secs(12);
 const ENDPOINT_SWITCH_WAIT: Duration = Duration::from_secs(2);
 const ENDPOINT_SWITCH_POLL: Duration = Duration::from_millis(25);
 
-pub fn calling_realtime_config(ringable: bool, instance: InstanceNames) -> RealtimeConfig {
+pub fn calling_realtime_config(
+    personal: bool,
+    ringable: bool,
+    instance: InstanceNames,
+) -> RealtimeConfig {
+    let base = if personal {
+        RealtimeConfig::personal()
+    } else {
+        RealtimeConfig::default()
+    };
     RealtimeConfig {
         instance,
         forward_callbacks: true,
         ringable,
-        ..RealtimeConfig::default()
+        ..base
     }
 }
 
@@ -224,7 +233,7 @@ impl Inner {
 
     pub(crate) fn participant(&self, participant_id: &str) -> Participant {
         Participant {
-            mri: format!("8:orgid:{}", self.identity.object_id),
+            mri: self.identity.mri.clone(),
             display_name: self.identity.display_name.clone(),
             endpoint_id: self.endpoint().endpoint_id,
             participant_id: participant_id.to_owned(),
@@ -316,7 +325,11 @@ impl CallEngine {
     ) -> Result<(CallEngine, mpsc::UnboundedReceiver<EngineEvent>)> {
         let mut realtime = Realtime::start_with(
             &session,
-            calling_realtime_config(config.ringable, config.instance.clone()),
+            calling_realtime_config(
+                session.is_personal(),
+                config.ringable,
+                config.instance.clone(),
+            ),
         )
         .await?;
         let callbacks = realtime
@@ -731,8 +744,8 @@ mod tests {
 
     #[test]
     fn only_the_ringable_engine_registers_for_calls() {
-        assert!(calling_realtime_config(true, calling_instance_names()).ringable);
-        assert!(!calling_realtime_config(false, calling_instance_names()).ringable);
-        assert!(calling_realtime_config(true, calling_instance_names()).forward_callbacks);
+        assert!(calling_realtime_config(false, true, calling_instance_names()).ringable);
+        assert!(!calling_realtime_config(false, false, calling_instance_names()).ringable);
+        assert!(calling_realtime_config(false, true, calling_instance_names()).forward_callbacks);
     }
 }

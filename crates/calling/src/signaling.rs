@@ -25,11 +25,15 @@ const PLATFORM_NAME: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebK
 const SDP_CONTENT_TYPE: &str = "application/sdp-ngc-1.0";
 const ENDPOINT_CAPABILITIES: u64 = 73463;
 const ONE_TO_ONE_THREAD_SUFFIX: &str = "@unq.gbl.spaces";
+/// The chat of two personal accounts, e.g. `19:uni01_…@thread.v2`.
+const PERSONAL_ONE_TO_ONE_PREFIX: &str = "19:uni01_";
 const DIRECT_REQUIRED_FEATURES: &str = "nonByPass";
 const CLIENT_ENDPOINT_CAPABILITIES: u64 = 47150826;
 const TEAMS_HOSTS: [HostRule; 1] = [HostRule::Domain("teams.microsoft.com")];
 const BACKEND_SUFFIX: &str = ".skype.com";
 const AUTHZ_SCOPE_NAME: &str = "authorization.readwrite";
+/// Rings for personal accounts name this proxy, already with the backend in the path.
+const CONSUMER_PROXY_HOST: &str = "api.flightproxy.skype.com";
 const FLIGHTPROXY_EP: &str = "https://api.flightproxy.teams.microsoft.com/api/v2/ep";
 const CONVERSATION_LINK_NAMES: [&str; 11] = [
     "conversationEnd",
@@ -188,6 +192,9 @@ fn is_backend_host(host: &str) -> bool {
 pub fn routed_url(url: &str) -> Result<String> {
     let parsed = plain_https(url)?;
     let host = parsed.host_str().unwrap_or_default();
+    if host == CONSUMER_PROXY_HOST {
+        return Ok(parsed.into());
+    }
     if !is_backend_host(host) {
         return Ok(trusted_teams_url(url)?.into());
     }
@@ -338,14 +345,11 @@ impl Signaling {
         trace: Option<&RequestTrace>,
     ) -> Result<ApiResponse> {
         request.url = routed_url(&request.url)?;
-        let requests = [request];
-        let response = match trace {
-            Some(trace) => session.batch_traced(&requests, &ic3_scope(), trace).await?,
-            None => session.batch(&requests, &ic3_scope()).await?,
-        }
-        .remove(0);
+        let response = crate::wire::send(session, request, trace).await?;
         if response.is_success() {
-            if let Some(line) = success_line(response.status, trace.is_some()) {
+            if let Some(line) =
+                success_line(response.status, trace.is_some() && !session.is_personal())
+            {
                 self.timeline.record(label, line);
             }
             return Ok(response);
@@ -849,6 +853,7 @@ impl Signaling {
     }
 
     async fn bot_command(&self, command_url: &str, body: Value, label: &str) -> Result<u16> {
+        crate::wire::work_only(&self.session)?;
         let command_url = trusted_teams_url(command_url)?;
         let arguments = json!({
             "url": command_url.as_str(),
@@ -1119,7 +1124,10 @@ impl InviteTarget {
     pub fn is_one_to_one(&self) -> bool {
         match self {
             InviteTarget::People { callees, thread_id } => {
-                callees.len() == 1 && thread_id.ends_with(ONE_TO_ONE_THREAD_SUFFIX)
+                callees.len() == 1
+                    && (callees[0].mri == ECHO_BOT_MRI
+                        || thread_id.ends_with(ONE_TO_ONE_THREAD_SUFFIX)
+                        || thread_id.starts_with(PERSONAL_ONE_TO_ONE_PREFIX))
             }
             InviteTarget::Echo | InviteTarget::Meeting(_) => false,
         }
@@ -1519,11 +1527,16 @@ fn attached_from(body: &Value) -> Result<Attached> {
 
 #[derive(Debug, Clone)]
 pub struct SelfIdentity {
+    pub mri: String,
+    /// The Entra object id; a personal account has its Skype id here.
     pub object_id: String,
     pub display_name: String,
 }
 
 pub async fn fetch_self(session: &Session) -> Result<SelfIdentity> {
+    if session.is_personal() {
+        return fetch_personal_self(session).await;
+    }
     let response = session
         .request(
             Method::Get,
@@ -1532,15 +1545,32 @@ pub async fn fetch_self(session: &Session) -> Result<SelfIdentity> {
             None,
         )
         .await?;
+    let object_id = response.body["id"]
+        .as_str()
+        .ok_or_else(|| Error::Signaling("graph /me without id".into()))?
+        .to_owned();
     Ok(SelfIdentity {
-        object_id: response.body["id"]
-            .as_str()
-            .ok_or_else(|| Error::Signaling("graph /me without id".into()))?
-            .to_owned(),
+        mri: format!("8:orgid:{object_id}"),
+        object_id,
         display_name: response.body["displayName"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+    })
+}
+
+async fn fetch_personal_self(session: &Session) -> Result<SelfIdentity> {
+    let mri = chatsvc::personal::calling::own_mri(session)
+        .await
+        .map_err(|error| Error::Signaling(error.to_string()))?;
+    Ok(SelfIdentity {
+        object_id: mri.trim_start_matches("8:").to_owned(),
+        display_name: chatsvc::personal::profile_name(session, &mri)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        mri,
     })
 }
 
@@ -1614,6 +1644,31 @@ pub async fn ensure_echo_bot_thread(session: &Session, self_object_id: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_personal_ring_link_keeps_its_own_proxy() {
+        let link = "https://api.flightproxy.skype.com/api/v2/cp/cc-x.cc.skype.com/cc/v1/attach";
+        assert_eq!(routed_url(link).unwrap(), link);
+        assert!(routed_url("http://api.flightproxy.skype.com/x").is_err());
+        assert_eq!(
+            routed_url("https://cc-x.cc.skype.com/cc/v1/attach").unwrap(),
+            "https://api.flightproxy.teams.microsoft.com/api/v2/ep/cc-x.cc.skype.com/cc/v1/attach"
+        );
+    }
+
+    #[test]
+    fn two_personal_accounts_call_each_other_directly() {
+        let target = |mri: &str, thread_id: &str| InviteTarget::People {
+            callees: vec![Callee {
+                mri: mri.into(),
+                display_name: String::new(),
+            }],
+            thread_id: thread_id.into(),
+        };
+        assert!(target("8:live:ada", "19:uni01_x@thread.v2").is_one_to_one());
+        assert!(target(ECHO_BOT_MRI, "").is_one_to_one());
+        assert!(!target("8:live:ada", "19:x@thread.v2").is_one_to_one());
+    }
 
     #[test]
     fn only_an_untraced_success_writes_a_plain_status_line() {

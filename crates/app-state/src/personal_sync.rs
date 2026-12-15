@@ -24,6 +24,7 @@ use teams_core::{CoreEvent, chat_record, message_record};
 use tokio::sync::watch;
 
 use crate::backend::{BackendEvent, ConnectionState, EventSender};
+use crate::call::CallLauncher;
 
 const CONNECT_RETRY: Duration = Duration::from_secs(8);
 const SYNC_INTERVAL: Duration = Duration::from_secs(8);
@@ -81,6 +82,11 @@ pub async fn supervise_personal(
     };
     // Lets the outbox send through the same page-fetch session once it is connected.
     let _ = events.send(BackendEvent::PersonalSession(session.clone()));
+    let rings = events.clone();
+    let launcher = CallLauncher::start(transport, activity.is_some(), true, move |event| {
+        let _ = rings.send(BackendEvent::Ring(event));
+    });
+    let _ = events.send(BackendEvent::Calls(launcher));
     // Dropping the sender would take the account offline.
     let _online =
         activity.map(|activity| presence_link::start_personal(&session, activity, &unregister));

@@ -35,6 +35,7 @@ impl CallLauncher {
     pub fn start(
         transport: Arc<dyn Transport>,
         ringable: bool,
+        personal: bool,
         on_event: impl Fn(EngineEvent) + Send + 'static,
     ) -> Arc<CallLauncher> {
         let launcher = Arc::new(CallLauncher {
@@ -47,7 +48,7 @@ impl CallLauncher {
         let sessions = Arc::new(OnceCell::new());
         crate::runtime::handle().spawn(async move {
             let (engine, mut events) = start_with_retry(
-                || start_engine(transport.clone(), sessions.clone(), ringable),
+                || start_engine(transport.clone(), sessions.clone(), ringable, personal),
                 &START_RETRY_STEPS,
                 START_RETRY_STEADY,
             )
@@ -69,6 +70,19 @@ impl CallLauncher {
 
     async fn ready_engine(&self) -> Option<CallEngine> {
         wait_until_ready(self.engine.subscribe(), READY_WAIT).await
+    }
+
+    /// For the calendar, meetings and backgrounds: they need work tokens, and looking for one
+    /// reloads the page of a personal account.
+    fn work_engine(&self) -> Option<CallEngine> {
+        self.engine()
+            .filter(|engine| !engine.session().is_personal())
+    }
+
+    async fn ready_work_engine(&self) -> Option<CallEngine> {
+        self.ready_engine()
+            .await
+            .filter(|engine| !engine.session().is_personal())
     }
 
     fn start_when_ready(&self, spec: CallSpec, kind: OutgoingKind) -> CallHandle {
@@ -134,7 +148,7 @@ impl CallLauncher {
         cache: &BackgroundCache,
         thumbnails: usize,
     ) -> Option<Vec<DefaultBackground>> {
-        let session = self.engine()?.session();
+        let session = self.work_engine()?.session();
         let catalog = cache.refresh_catalog(&session).await.ok()?;
         for image in catalog.iter().take(thumbnails) {
             let _ = cache.ensure_thumbnail(&session, image).await;
@@ -147,7 +161,7 @@ impl CallLauncher {
         cache: &BackgroundCache,
         image: &DefaultBackground,
     ) -> Option<std::path::PathBuf> {
-        let session = self.engine()?.session();
+        let session = self.work_engine()?.session();
         cache.ensure_image(&session, image).await.ok()
     }
 
@@ -165,7 +179,7 @@ impl CallLauncher {
 
     pub async fn create_meet_now(&self, subject: &str) -> Result<String, String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -180,7 +194,7 @@ impl CallLauncher {
         draft: MeetingDraft,
     ) -> Result<chatsvc::NewEvent, String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -212,7 +226,7 @@ impl CallLauncher {
         draft: MeetingDraft,
     ) -> Result<chatsvc::CreatedEvent, String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -229,7 +243,7 @@ impl CallLauncher {
         join_url: &str,
     ) -> Result<chatsvc::CreatedEvent, String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -240,7 +254,7 @@ impl CallLauncher {
     }
 
     pub async fn time_zone_name(&self, mail: &str) -> Option<String> {
-        let session = self.engine()?.session();
+        let session = self.work_engine()?.session();
         graph::Graph::new(session)
             .time_zone_name(mail)
             .await
@@ -257,7 +271,7 @@ impl CallLauncher {
         comment: &str,
     ) -> Result<(), String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -273,7 +287,7 @@ impl CallLauncher {
         ical_uid: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -289,7 +303,7 @@ impl CallLauncher {
         ical_uid: Option<&str>,
     ) -> Result<(), String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -305,7 +319,7 @@ impl CallLauncher {
         end: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<chatsvc::CalendarEvent>, String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -320,7 +334,7 @@ impl CallLauncher {
         start: chrono::DateTime<chrono::Utc>,
         end: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<chatsvc::Reminder>, String> {
-        let session = self.engine().ok_or_else(|| not_ready())?.session();
+        let session = self.work_engine().ok_or_else(|| not_ready())?.session();
         chatsvc::Calendar::new(&session)
             .reminder_view(start, end)
             .await
@@ -333,7 +347,7 @@ impl CallLauncher {
         until: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -345,7 +359,7 @@ impl CallLauncher {
 
     pub async fn dismiss_reminder(&self, event_id: &str) -> Result<(), String> {
         let session = self
-            .ready_engine()
+            .ready_work_engine()
             .await
             .ok_or_else(|| not_ready())?
             .session();
@@ -356,7 +370,7 @@ impl CallLauncher {
     }
 
     pub async fn live_meeting(&self, thread_id: &str) -> Option<LiveMeeting> {
-        let session = self.engine()?.session();
+        let session = self.work_engine()?.session();
         fetch_live_meeting(&session, thread_id).await.ok().flatten()
     }
 }
@@ -397,15 +411,19 @@ async fn start_engine(
     transport: Arc<dyn Transport>,
     sessions: Arc<OnceCell<(Session, Session)>>,
     ringable: bool,
+    personal: bool,
 ) -> calling::Result<(
     CallEngine,
     tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
 )> {
     let (session, poll_session) = sessions
         .get_or_try_init(|| async move {
-            let session =
-                Session::with_transport(transport.clone(), SessionConfig::for_app()).await?;
-            let poll_session = Session::with_transport(transport, SessionConfig::for_app()).await?;
+            let config = || match personal {
+                true => SessionConfig::for_personal(),
+                false => SessionConfig::for_app(),
+            };
+            let session = Session::with_transport(transport.clone(), config()).await?;
+            let poll_session = Session::with_transport(transport, config()).await?;
             Ok::<_, calling::Error>((session, poll_session))
         })
         .await?

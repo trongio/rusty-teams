@@ -307,6 +307,10 @@ try {
   // A token cached by an older script has no AMS host next to it.
   let acquired = await acquireSkype(Boolean(args.upload) && !cache.ams);
   if (acquired.error) return acquired.error;
+  if (args.authMode === "identity") {
+    const claims = acquired.token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return { status: 200, body: { skypeId: JSON.parse(atob(claims)).skypeid || "" } };
+  }
   if (args.upload) {
     const uploaded = await uploadImage(acquired.token);
     if (uploaded.status !== 401 || acquired.fresh) return uploaded;

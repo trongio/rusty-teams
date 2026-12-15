@@ -430,7 +430,7 @@ async fn supervise(
     let engine = Arc::new(engine);
     let _ = events.send(BackendEvent::Engine(engine.clone()));
     let ring_events = events.clone();
-    let launcher = CallLauncher::start(transport, ringable, move |event| {
+    let launcher = CallLauncher::start(transport, ringable, false, move |event| {
         let _ = ring_events.send(BackendEvent::Ring(event));
     });
     let _ = events.send(BackendEvent::Calls(launcher));

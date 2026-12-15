@@ -186,10 +186,10 @@ impl AppState {
             .iter()
             .filter(|chat| is_one_on_one(chat))
             .filter_map(|chat| {
-                let plan = plan_for_chat(chat, self.directory.me.as_ref())?;
+                let plan = plan_for_chat(chat, self.directory.me.as_ref(), self.is_personal())?;
                 let (mri, name) = plan.callees.into_iter().next()?;
                 Some(TransferCandidate {
-                    user_id: mri.strip_prefix("8:orgid:").map(str::to_owned),
+                    user_id: calling::user_id_of(&mri).map(str::to_owned),
                     mri,
                     name,
                     chat_id: chat.id.clone(),
