@@ -257,9 +257,51 @@ async fn resend_record(engine: &Arc<Engine>, record: OutboxRecord) {
     };
 }
 
-fn personal_reply_html(store: &Store, record: &OutboxRecord, outgoing: &Outgoing) -> String {
+/// Files have no personal upload yet, so they are refused instead of being left out silently.
+fn ensure_personal_sendable(target: OutboxTarget, outgoing: &Outgoing) -> teams_core::Result<()> {
+    if !matches!(target, OutboxTarget::Flat) {
+        return Err(teams_core::Error::Unsupported(
+            "personal Teams Free only sends chat messages and quote replies",
+        ));
+    }
+    if !outgoing.files.is_empty() {
+        return Err(teams_core::Error::Unsupported(
+            "sending files with a personal account",
+        ));
+    }
+    Ok(())
+}
+
+/// The message body with each inline image uploaded and linked the way Teams does.
+async fn personal_body_html(
+    session: &session::Session,
+    conversation_id: &str,
+    outgoing: &Outgoing,
+) -> teams_core::Result<String> {
+    let mut uploaded = Vec::new();
+    for image in &outgoing.extras().images {
+        uploaded.push(
+            chatsvc::personal::upload_image(
+                session,
+                conversation_id,
+                &image.bytes,
+                &teams_core::image_file_name(image),
+            )
+            .await
+            .map_err(teams_core::Error::from)?,
+        );
+    }
+    Ok(teams_core::with_ams_images(&outgoing.html(), &uploaded))
+}
+
+fn with_personal_quote(
+    store: &Store,
+    record: &OutboxRecord,
+    outgoing: &Outgoing,
+    body: String,
+) -> String {
     let Some(reply) = outgoing.reply.as_ref() else {
-        return outgoing.html();
+        return body;
     };
     let original = store
         .messages_by_id(&record.conversation_id, &[reply.message_id.clone()])
@@ -273,7 +315,7 @@ fn personal_reply_html(store: &Store, record: &OutboxRecord, outgoing: &Outgoing
             .and_then(|message| message.sender_name.clone())
             .or_else(|| Some(reply.author.clone())),
     });
-    format!("{blockquote}{}", outgoing.html())
+    format!("{blockquote}{body}")
 }
 
 fn personal_message_properties(store: &Store, record: &OutboxRecord, outgoing: &Outgoing) -> Value {
@@ -310,22 +352,18 @@ fn personal_message_properties(store: &Store, record: &OutboxRecord, outgoing: &
 }
 
 /// Sends through the personal page-fetch session (ADR 0031): plain chat messages and
-/// quote replies on `teams.live.com`, with no channels, banners or uploads.
+/// quote replies with inline images on `teams.live.com`, with no channels, banners or files.
 async fn personal_attempt(
+    session: &session::Session,
     messages: &chatsvc::personal::PersonalMessages,
     store: &Store,
     record: &OutboxRecord,
     outgoing: &Outgoing,
     display_name: &str,
 ) -> teams_core::Result<Delivered> {
-    if !matches!(record.target, OutboxTarget::Flat)
-        || (outgoing.reply.is_some() && outgoing.has_attachments())
-    {
-        return Err(teams_core::Error::Unsupported(
-            "personal Teams Free only sends chat messages and quote replies",
-        ));
-    }
-    let html = personal_reply_html(store, record, outgoing);
+    ensure_personal_sendable(record.target, outgoing)?;
+    let body = personal_body_html(session, &record.conversation_id, outgoing).await?;
+    let html = with_personal_quote(store, record, outgoing, body);
     let properties = personal_message_properties(store, record, outgoing);
     let message_id = chatsvc::personal::post_html_message_with_properties(
         messages,
@@ -351,13 +389,7 @@ pub async fn deliver_personal(
     target: OutboxTarget,
     outgoing: &Outgoing,
 ) -> teams_core::Result<Delivered> {
-    if !matches!(target, OutboxTarget::Flat)
-        || (outgoing.reply.is_some() && outgoing.has_attachments())
-    {
-        return Err(teams_core::Error::Unsupported(
-            "personal Teams Free only sends chat messages and quote replies",
-        ));
-    }
+    ensure_personal_sendable(target, outgoing)?;
     let display_name = {
         let name = my_display_name(store);
         if name.is_empty() {
@@ -378,7 +410,8 @@ pub async fn deliver_personal(
         last_error: None,
         created_at: Utc::now(),
     };
-    let html = personal_reply_html(store, &record, outgoing);
+    let body = personal_body_html(session, conversation_id, outgoing).await?;
+    let html = with_personal_quote(store, &record, outgoing, body);
     let properties = personal_message_properties(store, &record, outgoing);
     let message_id = chatsvc::personal::post_html_message_with_properties(
         &messages,
@@ -440,6 +473,7 @@ pub async fn refresh_personal_conversation(
 }
 
 async fn personal_resend(
+    session: &session::Session,
     messages: &chatsvc::personal::PersonalMessages,
     store: &Store,
     record: &OutboxRecord,
@@ -454,7 +488,7 @@ async fn personal_resend(
         {
             tokio::time::sleep(delay).await;
         }
-        match personal_attempt(messages, store, record, outgoing, display_name).await {
+        match personal_attempt(session, messages, store, record, outgoing, display_name).await {
             Ok(_) => return Ok(()),
             Err(error) if is_permanent(&error) => return Err(short_error(&error)),
             Err(error) => failure = short_error(&error),
@@ -464,13 +498,16 @@ async fn personal_resend(
 }
 
 async fn personal_resend_record(
+    session: &session::Session,
     messages: &chatsvc::personal::PersonalMessages,
     store: &store::Store,
     record: OutboxRecord,
     display_name: &str,
 ) {
     let outcome = match outgoing_of(&record) {
-        Some(outgoing) => personal_resend(messages, store, &record, &outgoing, display_name).await,
+        Some(outgoing) => {
+            personal_resend(session, messages, store, &record, &outgoing, display_name).await
+        }
         None => Err(app_base::ui_locale::tr("state.outbox.unreadable")),
     };
     match outcome {
@@ -568,7 +605,8 @@ impl AppState {
             let messages = chatsvc::personal::messages(&session);
             for (conversation_id, records) in saved_before(records, cutoff) {
                 for record in records {
-                    personal_resend_record(&messages, &store, record, &display_name).await;
+                    personal_resend_record(&session, &messages, &store, record, &display_name)
+                        .await;
                     let _ = finished.send(conversation_id.clone());
                 }
             }
