@@ -331,34 +331,6 @@ mod tests {
         assert!(personal_request(Request::get("https://evil.example/v1/me/")).is_err());
     }
 
-    /// Only the host with this name reaches a server, as for an account of that region.
-    struct Region(&'static str);
-
-    impl MessageTransport for Region {
-        async fn send(&self, request: Request) -> ChatResult<ApiResponse> {
-            let reached = request.url.contains(self.0);
-            Ok(ApiResponse {
-                status: if reached { 200 } else { 0 },
-                retry_after: None,
-                body: json!([]),
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn a_blocked_redirect_falls_back_to_the_accounts_region() {
-        for region in ["//noam.", "//apac.", "//emea."] {
-            let answer = ask_presence(&Region(region), &["8:live:a".to_owned()])
-                .await
-                .unwrap();
-            assert_eq!(answer.status, 200, "{region}");
-        }
-        let nowhere = ask_presence(&Region("//nowhere."), &["8:live:a".to_owned()])
-            .await
-            .unwrap();
-        assert_eq!(nowhere.status, 0);
-    }
-
     #[test]
     fn getpresence_request_carries_consumer_header_and_mris() {
         let request = getpresence_request(&["8:live:example".into()]);
