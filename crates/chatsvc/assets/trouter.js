@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 6;
+  const VERSION = 7;
   const GLOBAL_NAME = '__chatsvcTrouter';
   const BINDING_NAME = '__chatsvcRealtime';
   const EPID_KEY = '__chatsvcEpid';
@@ -20,6 +20,7 @@
   const MAX_SENDER_NAME = 256;
   const FORWARD_CALLBACKS = false;
   const RINGABLE = false;
+  const PERSONAL_RINGS = false;
   const CALLBACK_PREFIX = 'callAgent/';
   const CALLBACK_REPLY_TIMEOUT_MS = 5000;
 
@@ -165,22 +166,28 @@
     if (Number.parseInt(data, 10) === state.activityAckId) clearTimeout(state.activityResendTimer);
   };
 
+  // Teams Free registers its calling endpoint twice; the second id ends in -gg.
+  const registrationIds = () => PERSONAL_RINGS ? [state.epid, state.epid + '-gg'] : [state.epid];
+
   const register = async (surl) => {
     state.surl = surl || state.surl;
     const registration = RINGABLE ? CALLING_REGISTRATION : WORKER_REGISTRATION;
-    const body = {
-      clientDescription: {appId: registration.appId, aesKey: '', languageId: 'en-US', platform: 'chrome',
-        templateKey: registration.templateKey, platformUIVersion: UI_VERSION,
-        ...(RINGABLE ? {productContext: ''} : {})},
-      registrationId: state.epid, nodeId: '',
-      transports: {TROUTER: [{context: '', path: state.surl, ttl: 3600}]},
-    };
-    const response = await fetch(REGISTRAR, {
-      method: 'POST', body: JSON.stringify(body),
-      headers: {Authorization: 'Bearer ' + state.token, 'X-MS-Migration': 'True',
-        'Content-Type': 'application/json', Accept: 'application/json, text/javascript'},
-    });
-    if (!response.ok) throw new Error('registrar_http_' + response.status);
+    for (const registrationId of registrationIds()) {
+      const twin = registrationId !== state.epid;
+      const body = {
+        clientDescription: {appId: registration.appId, aesKey: '', languageId: twin ? '' : 'en-US', platform: 'chrome',
+          templateKey: registration.templateKey, platformUIVersion: UI_VERSION,
+          ...(twin || (RINGABLE && !PERSONAL_RINGS) ? {productContext: ''} : {})},
+        registrationId, nodeId: '',
+        transports: {TROUTER: [{context: '', path: state.surl, ttl: 3600}]},
+      };
+      const response = await fetch(REGISTRAR, {
+        method: 'POST', body: JSON.stringify(body),
+        headers: {Authorization: 'Bearer ' + state.token, 'X-MS-Migration': 'True',
+          'Content-Type': 'application/json', Accept: 'application/json, text/javascript'},
+      });
+      if (!response.ok) throw new Error('registrar_http_' + response.status);
+    }
     state.registeredAt = Date.now();
   };
   const registerDetail = (error) => (/^registrar_http_\d+$/.test(error && error.message) ? error.message : 'registrar_failed');
@@ -313,9 +320,11 @@
       let unregistered = null;
       if (state.token) {
         try {
-          const response = await fetch(`${REGISTRAR}/${state.epid}`, {
-            method: 'DELETE', headers: {Authorization: 'Bearer ' + state.token, 'X-MS-Migration': 'True'}});
-          unregistered = response.status;
+          for (const registrationId of registrationIds().reverse()) {
+            const response = await fetch(`${REGISTRAR}/${registrationId}`, {
+              method: 'DELETE', headers: {Authorization: 'Bearer ' + state.token, 'X-MS-Migration': 'True'}});
+            unregistered = response.status;
+          }
         } catch (error) {}
       }
       shutdown();

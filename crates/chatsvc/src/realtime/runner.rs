@@ -34,6 +34,11 @@ const PERSONAL_PLATFORM: &str = "platform: 'edgeChromium'";
 const NO_RING_CONTEXT: &str = "{context: '', path: state.surl";
 /// Teams Free sends call rings only to endpoints of this context (`pnhContext` of its web client).
 const PERSONAL_RING_CONTEXT: &str = "{context: 'TFL', path: state.surl";
+const PERSONAL_RINGS_OFF: &str = "const PERSONAL_RINGS = false;";
+const WORK_UI_VERSION: &str = "const UI_VERSION = '1415/26091712213';";
+/// The service accepts an endpoint with an older version or another platform than the web
+/// client's, but then sends it no rings from other people (seen live).
+const PERSONAL_RING_UI_VERSION: &str = "const UI_VERSION = '1415/26121018742';";
 const STOP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The page worker with this instance's names baked in.
@@ -68,11 +73,15 @@ impl PageScript {
                 .replace(BEARER_HEADER, SKYPE_HEADER)
                 .replace(WORK_CALLING_REGISTRATION, PERSONAL_CALLING_REGISTRATION)
                 .replace(REGISTRATION_CHOICE, "CALLING_REGISTRATION")
-                .replace(WORK_UA, PERSONAL_UA)
-                .replace(WORK_PLATFORM, PERSONAL_PLATFORM);
-            if config.ringable {
-                worker_source = worker_source.replace(NO_RING_CONTEXT, PERSONAL_RING_CONTEXT);
-            }
+                .replace(WORK_UA, PERSONAL_UA);
+            worker_source = if config.ringable {
+                worker_source
+                    .replace(NO_RING_CONTEXT, PERSONAL_RING_CONTEXT)
+                    .replace(PERSONAL_RINGS_OFF, "const PERSONAL_RINGS = true;")
+                    .replace(WORK_UI_VERSION, PERSONAL_RING_UI_VERSION)
+            } else {
+                worker_source.replace(WORK_PLATFORM, PERSONAL_PLATFORM)
+            };
         }
         PageScript {
             global_name: names.global.clone(),
@@ -526,6 +535,30 @@ mod tests {
     }
 
     #[test]
+    fn a_personal_calling_endpoint_registers_like_the_web_client() {
+        let script = |ringable| {
+            PageScript::new(&RealtimeConfig {
+                ringable,
+                ..RealtimeConfig::personal()
+            })
+            .worker_source
+        };
+        let ringing = script(true);
+        for part in [
+            PERSONAL_RING_CONTEXT,
+            "const PERSONAL_RINGS = true;",
+            PERSONAL_RING_UI_VERSION,
+            WORK_PLATFORM,
+        ] {
+            assert!(ringing.contains(part), "{part}");
+        }
+        let quiet = script(false);
+        for part in [NO_RING_CONTEXT, PERSONAL_RINGS_OFF, WORK_UI_VERSION] {
+            assert!(quiet.contains(part), "{part}");
+        }
+    }
+
+    #[test]
     fn only_the_ringable_instance_registers_for_calls() {
         let ringable = PageScript::new(&RealtimeConfig {
             ringable: true,
@@ -548,7 +581,7 @@ mod tests {
             assert!(
                 script
                     .worker_source
-                    .contains("RINGABLE ? {productContext: ''} : {}")
+                    .contains("RINGABLE && !PERSONAL_RINGS) ? {productContext: ''} : {}")
             );
         }
     }
