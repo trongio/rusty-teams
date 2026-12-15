@@ -761,8 +761,13 @@ impl ConversationView {
             return;
         }
         let original = self.own_record(&edit.message_id, cx);
+        let kept_images = original
+            .as_ref()
+            .filter(|_| engine.is_none())
+            .map(|record| teams_core::edit_preserved(record).images_html)
+            .unwrap_or_default();
         if let Some(mut record) = original.clone() {
-            record.body_html = outgoing.html();
+            record.body_html = format!("{}{kept_images}", outgoing.html());
             record.edited_at = Some(Utc::now());
             record.subject = edited_subject(record.subject, subject.as_deref());
             let _ = store.upsert_messages(std::slice::from_ref(&record));
@@ -790,14 +795,11 @@ impl ConversationView {
             } else {
                 let session = personal_session.expect("personal session");
                 let messages = chatsvc::personal::messages(&session);
-                chatsvc::personal::edit_html(
-                    &messages,
-                    &conversation_id,
-                    &edit.message_id,
-                    &sent.html(),
-                )
-                .await
-                .map_err(|error| error.to_string())
+                // The composer edits the text only; the pictures of the message stay.
+                let html = format!("{}{kept_images}", sent.html());
+                chatsvc::personal::edit_html(&messages, &conversation_id, &edit.message_id, &html)
+                    .await
+                    .map_err(|error| error.to_string())
             }
         });
         cx.spawn_in(window, async move |this, cx| {
