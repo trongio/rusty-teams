@@ -254,6 +254,10 @@ pub struct Composer {
     table_menu: Option<TableMenu>,
     /// The first line of the code block whose language menu is open.
     code_language_menu: Option<usize>,
+    /// The language the app recognised, replaced while it is unsure or finds a better one.
+    detected_language: Option<String>,
+    /// The user picked a language for this draft, so none is guessed any more.
+    language_picked: bool,
     format_popup: Option<FormatPopup>,
     format_overflow: bool,
     format_bar: HashSet<String>,
@@ -402,6 +406,8 @@ impl Composer {
             table_picker: None,
             table_menu: None,
             code_language_menu: None,
+            detected_language: None,
+            language_picked: false,
             format_popup: None,
             format_overflow: false,
             format_bar: HashSet::new(),
@@ -520,6 +526,9 @@ impl Composer {
             return;
         }
         if matches!(typed, Some(' ' | '\n')) && self.convert_link(cursor, window, cx) {
+            return;
+        }
+        if self.detect_code_language(cursor, window, cx) {
             return;
         }
         self.convert_emoji(typed, cursor, window, cx);
@@ -695,6 +704,8 @@ impl Composer {
         self.previous_value = draft.text().to_owned();
         self.draft = draft;
         self.code_language_menu = None;
+        self.detected_language = None;
+        self.language_picked = false;
         self.pending_style = None;
         self.conversion = None;
         self.pasted_markdown = None;
@@ -772,6 +783,20 @@ impl Composer {
             return false;
         }
         match self.draft.delete_forward(selection.start) {
+            Some(cursor) => {
+                self.commit(Some(cursor), window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn leave_code(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let selection = self.selection(cx);
+        if !selection.is_empty() || self.input.read(cx).value().as_ref() != self.draft.text() {
+            return false;
+        }
+        match self.draft.leave_code_at_end(selection.start) {
             Some(cursor) => {
                 self.commit(Some(cursor), window, cx);
                 true

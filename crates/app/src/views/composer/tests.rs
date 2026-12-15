@@ -1556,6 +1556,41 @@ two https://c.d"
         );
     }
 
+    #[gpui_kit::test]
+    fn down_on_the_last_line_of_code_leaves_the_block(cx: &mut TestAppContext) {
+        let mut typist = typist(cx);
+        typist.type_text("```");
+        typist.type_text("test");
+        typist.press("down");
+        typist.type_text("after");
+        let draft = typist.draft();
+        assert_eq!(
+            draft.lines(),
+            [teams_core::LineKind::Code(None), teams_core::LineKind::Text]
+        );
+        assert!(draft.text().ends_with("test\nafter"));
+    }
+
+    #[gpui_kit::test]
+    fn the_language_of_typed_code_is_recognised_until_one_is_picked(cx: &mut TestAppContext) {
+        let mut typist = typist(cx);
+        let language = |typist: &mut Typist<'_>| typist.draft().lines()[0].clone();
+        typist.type_text("```");
+        typist.type_text("select * from table");
+        assert_eq!(
+            language(&mut typist),
+            teams_core::LineKind::Code(Some("sql".into()))
+        );
+        let composer = typist.composer.clone();
+        typist.act(|window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.choose_code_language(0, "plaintext", window, cx)
+            })
+        });
+        typist.type_text(" where id = 1");
+        assert_eq!(language(&mut typist), teams_core::LineKind::Code(None));
+    }
+
     fn insert_table(typist: &mut Typist<'_>, rows: usize, columns: usize) {
         let composer = typist.composer.clone();
         typist.act(|window, cx| {

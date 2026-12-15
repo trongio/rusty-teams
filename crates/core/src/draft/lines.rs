@@ -546,6 +546,26 @@ impl Draft {
         self.lines[last + 1] = LineKind::Text;
         Some(end + 1)
     }
+    /// Down on the last line of a code block that ends the message goes to a new text line below.
+    pub fn leave_code_at_end(&mut self, cursor: usize) -> Option<usize> {
+        let last = self.lines.len() - 1;
+        if self.line_at(cursor) != last || !matches!(self.lines[last], LineKind::Code(_)) {
+            return None;
+        }
+        self.journal = Journal::default();
+        let end = self.text.len();
+        self.splice(end..end, "\n", &[]);
+        self.lines[last + 1] = LineKind::Text;
+        Some(end + 1)
+    }
+    /// The code of the block at `cursor`, without its header mark.
+    pub fn code_at(&self, cursor: usize) -> Option<String> {
+        let block = self.code_block_at(cursor)?;
+        let lines: Vec<&str> = block
+            .map(|index| &self.text[self.content_range(index)])
+            .collect();
+        Some(lines.join("\n"))
+    }
     pub fn slice(&self, range: Range<usize>) -> Vec<DraftLine> {
         let mut lines = Vec::new();
         for (index, line) in self.line_ranges().into_iter().enumerate() {

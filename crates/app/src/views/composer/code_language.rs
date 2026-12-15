@@ -198,6 +198,39 @@ impl Composer {
         )
     }
 
+    /// Names the language of the code block being written. A language the user picked or typed
+    /// behind the fence stays.
+    pub(super) fn detect_code_language(
+        &mut self,
+        cursor: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(LineKind::Code(current)) = self.draft.lines().get(self.draft.line_at(cursor))
+        else {
+            return false;
+        };
+        let guessed = current.is_none() || *current == self.detected_language;
+        if self.language_picked || !guessed {
+            return false;
+        }
+        let Some(found) = self
+            .draft
+            .code_at(cursor)
+            .and_then(|code| teams_core::detect_code_language(&code))
+        else {
+            return false;
+        };
+        if current.as_deref() == Some(found) {
+            return false;
+        }
+        self.detected_language = Some(found.to_owned());
+        self.draft.set_code_language(cursor, Some(found.to_owned()));
+        self.commit(None, window, cx);
+        cx.notify();
+        true
+    }
+
     pub(super) fn choose_code_language(
         &mut self,
         at: usize,
@@ -207,6 +240,7 @@ impl Composer {
     ) {
         let language = (id != PLAIN_LANGUAGE).then(|| id.to_owned());
         self.draft.set_code_language(at, language);
+        self.language_picked = true;
         self.code_language_menu = None;
         self.commit(None, window, cx);
         cx.notify();
