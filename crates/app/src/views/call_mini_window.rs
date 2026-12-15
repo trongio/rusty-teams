@@ -132,6 +132,12 @@ pub(super) fn speaker_layer(state: &AppState, model: &CallModel, now: Instant) -
             .into_any_element();
     };
     match speaker_video(state, model, tile, now) {
+        Some(image) if image.size(0).height > image.size(0).width => h_flex()
+            .size_full()
+            .justify_center()
+            // The picture's own shape gives the width: an upright phone is shown whole.
+            .child(img(ImageSource::Render(image)).flex_none().h_full())
+            .into_any_element(),
         Some(image) => cover(image).into_any_element(),
         None => v_flex()
             .size_full()

@@ -63,6 +63,8 @@ const PULSE_PERIOD: Duration = Duration::from_millis(1400);
 const BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 const BLINK_DIMMED_OPACITY: f32 = 0.45;
 pub(super) const DISABLED_OPACITY: f32 = 0.4;
+/// The width of `border_2`.
+const TILE_BORDER: f32 = 2.;
 const TILE_RADIUS: f32 = 12.;
 const NAME_PLATE_BACKGROUND: f32 = 0.6;
 const COMPACT_PLATE_BELOW: f32 = 200.;
@@ -297,10 +299,47 @@ fn name_plate(size: TileSize, name: &str) -> Div {
         .child(name.to_owned())
 }
 
+/// An image element takes the shape of its picture, also against a given size: a tall picture then
+/// runs out of the bottom of a wide tile, and only its top shows. The tile's own shape prevents it.
+pub(super) fn picture_filling(image: Arc<RenderImage>, width: f32, height: f32) -> Img {
+    img(ImageSource::Render(image))
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .aspect_ratio(width.max(1.) / height.max(1.))
+}
+
 /// A phone held upright sends a tall picture. Filling a wide tile with it would cut off most of it.
 fn shows_whole(picture: (i32, i32), tile: TileSize) -> bool {
     let (width, height) = picture;
     height > width && tile.width > tile.height
+}
+
+const MIN_OWN_TILE: f32 = 120.;
+
+/// The other person's tile and the own one while the other phone is held upright: theirs takes
+/// the height of the stage, the own one what is left beside it.
+pub(super) fn upright_pair(
+    stage: (f32, f32),
+    picture: (f32, f32),
+    gap: f32,
+) -> Option<(TileSize, TileSize)> {
+    if picture.1 <= picture.0 || picture.0 <= 0. {
+        return None;
+    }
+    let height = stage.1.max(0.);
+    let width = (height * picture.0 / picture.1).floor();
+    let left = stage.0 - width - gap;
+    if left < MIN_OWN_TILE {
+        return None;
+    }
+    let own = TileSize::sixteen_by_nine(left.min(height * 16. / 9.).floor());
+    let peer = TileSize {
+        width,
+        height,
+        avatar: own.avatar,
+    };
+    Some((peer, own))
 }
 
 fn video_tile(
@@ -328,14 +367,18 @@ fn video_tile(
             transparent_black()
         })
         .child(
-            img(ImageSource::Render(image))
-                .size_full()
-                .object_fit(if fitted {
-                    ObjectFit::Contain
-                } else {
-                    ObjectFit::Cover
-                })
-                .rounded(px(TILE_RADIUS)),
+            picture_filling(
+                image,
+                (size.width - 2. * TILE_BORDER).max(0.),
+                (size.height - 2. * TILE_BORDER).max(0.),
+            )
+            .debug_selector(|| "call-tile-picture".into())
+            .object_fit(if fitted {
+                ObjectFit::Contain
+            } else {
+                ObjectFit::Cover
+            })
+            .rounded(px(TILE_RADIUS)),
         )
         .child(name_plate(size, name))
         .when(muted, |tile| tile.child(mute_badge()))
@@ -1880,6 +1923,31 @@ mod tests {
         shows_whole,
     };
     use crate::app_state::{AppState, Mode};
+
+    /// The element took the picture's shape before, so a tall one ran out of the tile.
+    #[gpui_kit::test]
+    fn a_tall_picture_stays_inside_its_wide_tile(cx: &mut TestAppContext) {
+        use gpui_kit::{IntoElement as _, point, px, size};
+        let picture = image::RgbaImage::new(36, 64);
+        let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(picture)]));
+        let tile = TileSize::sixteen_by_nine(480.);
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(800.), px(600.)), |_, _| {
+            super::video_tile(tile, image, "", false, false, &Default::default()).into_any_element()
+        });
+        let bounds = window.debug_bounds("call-tile-picture").unwrap();
+        assert_eq!(bounds.size, size(px(476.), px(266.)));
+    }
+
+    #[test]
+    fn a_tall_tile_uses_the_stage_height_beside_the_own_one() {
+        let (peer, own) = super::upright_pair((1000., 460.), (360., 640.), 8.).unwrap();
+        assert_eq!((peer.width, peer.height), (258., 460.));
+        assert!(own.width <= 1000. - 258. - 8. && own.height <= 460.);
+        // Held sideways, or no room: the gallery's equal tiles.
+        assert!(super::upright_pair((1000., 460.), (640., 360.), 8.).is_none());
+        assert!(super::upright_pair((200., 460.), (360., 640.), 8.).is_none());
+    }
 
     #[test]
     fn only_a_tall_picture_in_a_wide_tile_is_shown_whole() {

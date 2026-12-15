@@ -448,6 +448,26 @@ fn gallery_body(
         TILE_GAP,
     );
     let size = TileSize::sixteen_by_nine(grid.tile_width.floor());
+    let upright = match page.tiles.as_slice() {
+        [only] if page.own && model.is_one_to_one() => state
+            .call
+            .as_ref()
+            .and_then(|call| {
+                call.pictures
+                    .live(&calling::VideoKey::Person(only.mri.clone()), now)
+            })
+            .map(|image| image.size(0))
+            .and_then(|picture| {
+                super::call_view::upright_pair(
+                    (stage.0 - 2. * GRID_PADDING, stage.1 - 2. * GRID_PADDING),
+                    (picture.width.0 as f32, picture.height.0 as f32),
+                    TILE_GAP,
+                )
+            }),
+        _ => None,
+    };
+    let (size, own_size) = upright.unwrap_or((size, size));
+    let columns = if upright.is_some() { 2 } else { grid.columns };
     let mut tiles: Vec<AnyElement> = page
         .tiles
         .iter()
@@ -456,7 +476,7 @@ fn gallery_body(
     if page.own {
         tiles.insert(
             own_slot(model, &page.tiles),
-            own_tile(app, state, model, size, now),
+            own_tile(app, state, model, own_size, now),
         );
     }
     v_flex()
@@ -465,7 +485,7 @@ fn gallery_body(
         .items_center()
         .justify_center()
         .gap(px(TILE_GAP))
-        .children(rows_of(tiles, grid.columns))
+        .children(rows_of(tiles, columns))
         .when(paged, |body| {
             body.child(gallery_pager(app, page.page, page.pages))
         })
