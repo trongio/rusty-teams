@@ -101,7 +101,7 @@ impl AppState {
             self.raise_notice(read_only_sections(), None, cx);
             return;
         }
-        if self.engine.is_none() {
+        if self.engine.is_none() && self.writable_personal_session().is_none() {
             if self.mode.demo {
                 let demo_id = uuid::Uuid::new_v4().to_string();
                 self.directory.apply_folder_change(&change, &demo_id);
@@ -123,6 +123,17 @@ impl AppState {
         let Some(queued) = self.section_changes.in_flight().cloned() else {
             return;
         };
+        if let Some(session) = self.writable_personal_session() {
+            let change = teams_core::PersonalFolderChange::Folder(queued.change);
+            let write = self.personal_folder_write(session, change);
+            return self.run_chat_action(
+                app_base::ui_locale::tr(queued.label),
+                write,
+                Self::finish_section_change,
+                Self::finish_section_change,
+                cx,
+            );
+        }
         let Some(engine) = self.engine.clone() else {
             self.section_changes.clear();
             return;

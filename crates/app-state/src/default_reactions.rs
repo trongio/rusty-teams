@@ -54,6 +54,24 @@ impl AppState {
     }
 
     pub fn set_default_reactions(&mut self, reaction_ids: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(session) = self.writable_personal_session() {
+            let previous = self.default_reactions();
+            let _ = teams_core::store_account_default_reactions(&self.store, Some(&reaction_ids));
+            self.changed(cx);
+            let setting = teams_core::PersonalSetting::DefaultReactions(reaction_ids);
+            let write = self.personal_setting_write(session, setting);
+            return self.run_chat_action(
+                app_base::ui_locale::tr("state.label.default_reactions"),
+                write,
+                move |state, cx| {
+                    let _ =
+                        teams_core::store_account_default_reactions(&state.store, Some(&previous));
+                    state.changed(cx);
+                },
+                |_, _| {},
+                cx,
+            );
+        }
         let Some(engine_or_demo) = self.chat_action_engine(cx) else {
             return;
         };

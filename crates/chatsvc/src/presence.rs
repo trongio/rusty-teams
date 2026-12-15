@@ -227,13 +227,16 @@ impl<T: CardTransport> PresenceService<T> {
     }
 
     pub async fn status(&self, user_id: &str) -> Result<PresenceStatus> {
+        self.status_of(&format!("{ORGID_PREFIX}{user_id}")).await
+    }
+
+    pub async fn status_of(&self, mri: &str) -> Result<PresenceStatus> {
         let (url, resource) = self.url("/presence/getpresence/").await;
-        let mri = format!("{ORGID_PREFIX}{user_id}");
         let body = json!([{ "mri": mri }]);
         let answer = self
             .send(Request::with_body(Method::Post, &url, body), &url, resource)
             .await?;
-        parse_status(&answer, &mri, Utc::now())
+        parse_status(&answer, mri, Utc::now())
     }
 
     async fn send(&self, mut request: Request, url: &str, resource: String) -> Result<Value> {

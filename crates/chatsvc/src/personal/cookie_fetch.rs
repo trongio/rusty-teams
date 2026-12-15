@@ -10,7 +10,7 @@ use session::{ApiResponse, App, Request, Session};
 
 use crate::error::{Error, Result};
 use crate::messages::MessageTransport;
-use crate::pins::transport::{skype_fetch_answer, skype_fetch_args};
+use crate::pins::transport::{CsaTransport, skype_fetch_answer, skype_fetch_args};
 
 const PERSONAL_FETCH_HOSTS: &[HostRule] = &[
     HostRule::Exact("teams.live.com"),
@@ -58,6 +58,12 @@ impl MessageTransport for PersonalCookieTransport {
             .await
             .map_err(|error| Error::UnexpectedAnswer(error.to_string()))?;
         Ok(skype_fetch_answer(answer))
+    }
+}
+
+impl CsaTransport for PersonalCookieTransport {
+    async fn send(&self, request: Request) -> Result<ApiResponse> {
+        MessageTransport::send(self, request).await
     }
 }
 

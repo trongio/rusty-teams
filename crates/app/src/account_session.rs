@@ -198,7 +198,10 @@ impl AccountSession {
             self.account.clone(),
             self.store.clone(),
             transport,
-            !arguments.read_only && self.mode.capabilities().work_presence,
+            // On a personal account this only means showing the account as online.
+            !arguments.read_only
+                && (self.mode.capabilities().work_presence
+                    || self.context == TeamsContext::Personal),
             user_activity::track(user_input.clone()),
             self.orgs.active_guest().map(|org| org.id.clone()),
             arguments.refused_org.clone(),

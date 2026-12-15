@@ -80,6 +80,14 @@ impl<T: MessageTransport> Receipts<T> {
         }
     }
 
+    /// Read positions in a personal account's chats. Use a page-fetch transport.
+    pub fn for_personal(transport: T) -> Self {
+        Receipts {
+            transport,
+            base_url: crate::personal::CHATSVC_THREADS.to_owned(),
+        }
+    }
+
     pub fn horizons_url(&self, conversation_id: &str) -> String {
         format!(
             "{}/{}/consumptionhorizons",

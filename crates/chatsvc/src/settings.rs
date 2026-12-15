@@ -92,6 +92,15 @@ impl<T: MessageTransport> UserSettings<T> {
         }
     }
 
+    /// Account settings of a personal account. Use a page-fetch transport.
+    pub fn for_personal(transport: T) -> Self {
+        UserSettings {
+            transport,
+            base_url: "https://teams.live.com/api/chatsvc/consumer/v1/users/ME/properties"
+                .to_owned(),
+        }
+    }
+
     pub async fn chat_sections(&self) -> Result<ChatSectionSettings> {
         Ok(parse_chat_sections(&self.properties().await?))
     }

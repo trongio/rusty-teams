@@ -217,6 +217,9 @@ impl AppState {
     }
 
     pub fn refresh_own_status(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.writable_personal_session() {
+            return self.refresh_personal_status(session, cx);
+        }
         let Some(engine) = self.engine.clone().filter(|_| !self.mode.demo) else {
             return;
         };
@@ -237,14 +240,33 @@ impl AppState {
         forced: Option<ForcedAvailability>,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine_or_demo) = self.own_status_engine(cx) else {
-            return;
+        let personal = self.writable_personal_session();
+        let engine_or_demo = if personal.is_some() {
+            None
+        } else {
+            let Some(engine_or_demo) = self.own_status_engine(cx) else {
+                return;
+            };
+            engine_or_demo
         };
         let previous_status = self.own_status.clone();
         let previous_presence = self.own_presence_kind();
         self.own_status = with_forced(&previous_status, forced);
         if let Some(forced) = forced {
             self.show_own_presence(presence_kind_for(forced.kind), cx);
+        }
+        if let Some(session) = personal {
+            let write = self.personal_availability_write(session, forced);
+            return self.run_chat_action(
+                app_base::ui_locale::tr("state.label.status"),
+                write,
+                move |state, cx| {
+                    state.own_status = previous_status;
+                    state.show_own_presence(previous_presence, cx);
+                },
+                |state, cx| state.refresh_own_status(cx),
+                cx,
+            );
         }
         let Some(engine) = engine_or_demo else {
             return;
@@ -262,6 +284,24 @@ impl AppState {
     }
 
     pub fn set_own_status_note(&mut self, note: Option<StatusNote>, cx: &mut Context<Self>) {
+        if let Some(session) = self.writable_personal_session() {
+            let previous_status = self.own_status.clone();
+            self.own_status = with_note(&previous_status, note.clone());
+            cx.emit(AppEvent::Directory);
+            cx.notify();
+            let write = self.personal_note_write(session, note);
+            return self.run_chat_action(
+                app_base::ui_locale::tr("state.label.status_message"),
+                write,
+                move |state, cx| {
+                    state.own_status = previous_status;
+                    cx.emit(AppEvent::Directory);
+                    cx.notify();
+                },
+                |_, _| {},
+                cx,
+            );
+        }
         let Some(engine_or_demo) = self.own_status_engine(cx) else {
             return;
         };

@@ -58,6 +58,8 @@ mod message_window;
 pub mod native;
 mod notes_chat;
 mod people;
+mod personal_history;
+mod personal_settings;
 mod presence;
 mod preview;
 mod profile;
@@ -164,6 +166,7 @@ pub use events::CoreEvent;
 pub use external_image::external_image_url;
 pub use folders::{
     BoxFuture, ChatFolder, ChatsvcFolderSource, FolderChange, FolderKind, FolderSource,
+    PersonalFolderChange, change_personal_folders, refresh_personal_folders,
     store_section_settings, stored_section_settings,
 };
 pub use forwarded::{
@@ -192,6 +195,8 @@ pub use message_link::{
 pub use message_window::{JumpPlan, WINDOW_PAGE_SIZE, WindowPage, jump_plan, without_islands};
 pub use notes_chat::{is_notes_chat, notes_chat_title};
 pub use people::{MentionCandidate, PersonCandidate, PersonSource};
+pub use personal_history::{load_older_personal, note_personal_gap};
+pub use personal_settings::{PersonalSetting, refresh_personal_settings, save_personal_setting};
 pub use presence::{Activity, Availability, Presence};
 pub use preview::{
     AUDIO_PREVIEW, CARD_PREVIEW, FILE_PREVIEW, FORWARD_PREVIEW, GIF_PREVIEW, IMAGE_PREVIEW,
@@ -200,7 +205,7 @@ pub use preview::{
     preview_text,
 };
 pub use profile::{OrgPerson, PersonProfile};
-pub use receipts::{ReceiptReader, ReceiptState};
+pub use receipts::{PersonalReceipts, ReceiptReader, ReceiptState, refresh_personal_receipts};
 pub use remote::{ChatsPage, DeltaPage, Remote, RemotePage};
 pub use scheduled::NOTES_CHAT_ID;
 pub use skin_tone::{skin_tone, store_account_skin_tone};
@@ -209,10 +214,10 @@ pub use store::{ConversationHit, HIGHLIGHT_END, HIGHLIGHT_START, SearchHit};
 pub use stored::{
     AttachmentInfo, FileCard, FileKind, GroupMentionKind, ImageKind, ImageRef, MentionInfo,
     PROFILE_LINK_PREFIX, QuoteInfo, ReactionInfo, ReactionSummary, adaptive_cards, attachments,
-    can_delete, can_edit, card_texts, copy_text, files, images, linked_message_spans,
-    linked_message_spans_with, mentions, mentions_whole_chat, message_quote, message_spans,
-    misses_share_link, preview_language, quote_html, quotes, reaction_summaries, reactions,
-    readable_text, translated_spans, user_mention_inputs,
+    can_delete, can_edit, card_texts, copy_text, edit_preserved, files, images,
+    linked_message_spans, linked_message_spans_with, mentions, mentions_whole_chat, message_quote,
+    message_spans, misses_share_link, preview_language, quote_html, quotes, reaction_summaries,
+    reactions, readable_text, translated_spans, user_mention_inputs,
 };
 pub use table::{Cell, PICKER_COLUMNS, PICKER_ROWS, TABLE_MARK, Table, TableEdit};
 pub use team_admin::{MAX_CHANNEL_DESCRIPTION_LENGTH, MAX_CHANNEL_NAME_LENGTH};

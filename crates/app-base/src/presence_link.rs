@@ -53,6 +53,27 @@ pub fn start(
     signals
 }
 
+/// Keeps a personal account online while the app runs. Nothing pushes there, so the activity is
+/// always reported directly. Stops when the returned sender is dropped.
+pub fn start_personal(
+    session: &Session,
+    activity: watch::Receiver<bool>,
+    unregister: &Unregister,
+) -> mpsc::UnboundedSender<LinkSignal> {
+    let (signals, receiver) = mpsc::unbounded_channel();
+    let (sender, unregisters) = mpsc::unbounded_channel();
+    let _ = unregister.0.set(sender);
+    let mut link = Link::new(
+        chatsvc::personal::presence_service(session),
+        activity,
+        Arc::default(),
+    );
+    link.always_direct = true;
+    let _ = signals.send(LinkSignal::Endpoint(uuid::Uuid::new_v4().to_string()));
+    tokio::spawn(link.run(receiver, unregisters));
+    signals
+}
+
 /// Unregisters a session's presence endpoint when the app quits. Empty until the session's
 /// presence link starts.
 #[derive(Clone, Default)]
@@ -115,6 +136,7 @@ struct Link<T: CardTransport> {
     last_report: Option<Instant>,
     retry: RetryState,
     endpoint_logged: bool,
+    always_direct: bool,
 }
 
 impl<T: CardTransport> Link<T> {
@@ -134,6 +156,7 @@ impl<T: CardTransport> Link<T> {
             last_report: None,
             retry: RetryState::default(),
             endpoint_logged: false,
+            always_direct: false,
         }
     }
 
@@ -198,7 +221,11 @@ impl<T: CardTransport> Link<T> {
             return;
         };
         let now = Instant::now();
-        let down_for = self.down_since.map(|since| now.duration_since(since));
+        let down_for = if self.always_direct {
+            Some(FALLBACK_AFTER)
+        } else {
+            self.down_since.map(|since| now.duration_since(since))
+        };
         let wanted = match down_for {
             Some(down_for) if down_for >= FALLBACK_AFTER => ActivityReporting::Direct,
             _ => ActivityReporting::Transport,
@@ -218,7 +245,7 @@ impl<T: CardTransport> Link<T> {
     }
 
     async fn register(&mut self, endpoint_id: &str, reporting: ActivityReporting, now: Instant) {
-        if !self.endpoint_logged {
+        if !self.endpoint_logged && !self.always_direct {
             self.endpoint_logged = true;
             let endpoint = self.service.endpoint().await;
             crate::diagnostics::record(format!(

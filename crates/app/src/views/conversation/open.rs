@@ -20,7 +20,9 @@ use chrono::{DateTime, Local, Utc};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use store::MessageRecord;
-use teams_core::{AdaptiveCard, JumpPlan, LinkPreview, WindowDirection, is_notes_chat};
+use teams_core::{
+    AdaptiveCard, JumpPlan, LinkPreview, PersonalReceipts, WindowDirection, is_notes_chat,
+};
 
 impl ConversationView {
     pub(super) fn open(
@@ -751,7 +753,10 @@ impl ConversationView {
                 )
             }),
             syncing_messages: current.sync.messages,
-            can_load_older: self.app.read(cx).engine.is_some(),
+            can_load_older: {
+                let state = self.app.read(cx);
+                state.engine.is_some() || state.personal_session.is_some()
+            },
             start: self.start_info(cx),
             channel_post_order: self.channel_post_order(cx),
         })
@@ -1253,13 +1258,22 @@ impl ConversationView {
                 .collect();
             return (receipts, labels);
         }
-        let Some(engine) = state.engine.as_ref() else {
+        let engine = state.engine.as_ref();
+        let personal = (engine.is_none() && state.personal_session.is_some())
+            .then(|| records.first())
+            .flatten()
+            .map(|record| PersonalReceipts::load(&state.store, &record.conversation_id));
+        if engine.is_none() && personal.is_none() {
             return (HashMap::new(), HashMap::new());
-        };
+        }
         let mut receipts = HashMap::new();
         let mut labels = HashMap::new();
         for record in records {
-            let receipt_state = engine.receipt_state_for(record);
+            let receipt_state = match (engine, &personal) {
+                (Some(engine), _) => engine.receipt_state_for(record),
+                (None, Some(personal)) => personal.state(record),
+                (None, None) => teams_core::ReceiptState::Unknown,
+            };
             if let Some(label) = crate::rows::receipt_label(&receipt_state) {
                 labels.insert(record.message_id.clone(), label);
             }
@@ -1314,6 +1328,21 @@ impl ConversationView {
     }
     pub(super) fn refresh_receipts(&mut self, generation: u64, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
+        if state.engine.is_none()
+            && state.personal_session.is_some()
+            && let Some(Selection::Chat(chat_id)) = self.current.as_ref().map(|c| &c.selection)
+        {
+            let (app, chat_id) = (self.app.clone(), chat_id.clone());
+            if let Some(sync) = self.sync_of(generation) {
+                sync.receipts = false;
+            }
+            cx.defer(move |cx| {
+                app.update(cx, |state, cx| {
+                    state.refresh_personal_receipts(&chat_id, cx)
+                });
+            });
+            return;
+        }
         let (Some(engine), Some(Selection::Chat(chat_id))) = (
             state.engine.clone(),
             self.current.as_ref().map(|c| c.selection.clone()),
@@ -1392,7 +1421,12 @@ impl ConversationView {
         if self.is_detached() {
             return self.request_window_page(WindowDirection::Backward, cx);
         }
-        let engine = self.app.read(cx).engine.clone();
+        let state = self.app.read(cx);
+        let (engine, personal, store) = (
+            state.engine.clone(),
+            state.personal_session.clone(),
+            state.store.clone(),
+        );
         let Some(current) = self.current.as_mut() else {
             return;
         };
@@ -1411,13 +1445,22 @@ impl ConversationView {
         {
             return;
         }
-        let Some(engine) = engine else {
+        if engine.is_none() && personal.is_none() {
             return;
-        };
+        }
         current.loading_older = true;
         let conversation_id = current.selection.conversation_id().to_owned();
         let task_id = conversation_id.clone();
-        let receiver = runtime::spawn(async move { engine.load_older(&task_id).await });
+        let receiver = runtime::spawn(async move {
+            match (engine, personal) {
+                (Some(engine), _) => engine.load_older(&task_id).await,
+                (None, Some(session)) => {
+                    let transport = chatsvc::personal::PersonalCookieTransport::new(&session);
+                    teams_core::load_older_personal(transport, &store, &task_id).await
+                }
+                (None, None) => Ok(Vec::new()),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             this.update(cx, |this, cx| {

@@ -12,6 +12,7 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 agents.workspace = true
 calling.workspace = true
 chatsvc.workspace = true
+uuid.workspace = true
 chrono.workspace = true
 directories.workspace = true
 futures-channel = "0.3"

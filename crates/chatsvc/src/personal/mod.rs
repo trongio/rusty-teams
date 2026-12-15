@@ -34,8 +34,8 @@ pub use media::{
 };
 pub use people::{PersonalPerson, search_people};
 pub use presence::{
-    CONSUMER_CLIENT_TYPE, CONSUMER_CLIENT_TYPE_HEADER, PERSONAL_PRESENCE_URL, mri_for_user_id,
-    presences,
+    CONSUMER_CLIENT_TYPE, CONSUMER_CLIENT_TYPE_HEADER, PERSONAL_PRESENCE_URL,
+    PersonalPresenceTransport, mri_for_user_id, presence_service, presences,
 };
 pub use protocol::{PersonalError, PersonalOperation, PersonalProtocol, Result};
 pub use read_horizon::set_read_horizon;

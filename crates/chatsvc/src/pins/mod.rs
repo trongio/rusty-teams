@@ -42,6 +42,17 @@ impl Pins<SkypeTokenTransport> {
     }
 }
 
+impl Pins<crate::personal::PersonalCookieTransport> {
+    /// Chat folders of a personal account: the same service on the personal origin.
+    pub fn for_personal(session: &Session) -> Self {
+        Pins {
+            transport: crate::personal::PersonalCookieTransport::new(session),
+            base_url: "https://teams.live.com/api/csa/api/v1/teams/users/me".to_owned(),
+            api_url: "https://teams.live.com/api/csa/api/v1".to_owned(),
+        }
+    }
+}
+
 impl<T: CsaTransport> Pins<T> {
     pub fn with_transport(transport: T, region: &str) -> Self {
         Pins {

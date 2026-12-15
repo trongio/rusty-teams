@@ -468,6 +468,7 @@ pub async fn refresh_personal_conversation(
     if synced.is_empty() {
         return false;
     }
+    let _ = teams_core::note_personal_gap(store, conversation_id, &synced);
     let _ = store.upsert_messages(&synced);
     true
 }

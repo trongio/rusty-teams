@@ -49,6 +49,8 @@ pub async fn aggregator_chat(session: &Session, chat_id: &str) -> Result<Value> 
 pub struct ChatListing<T: MessageTransport = SessionMessageTransport> {
     transport: T,
     region: String,
+    /// The conversations list when it is not on the work proxy.
+    personal: bool,
 }
 
 impl ChatListing<SessionMessageTransport> {
@@ -62,10 +64,23 @@ impl<T: MessageTransport> ChatListing<T> {
         ChatListing {
             transport,
             region: region.to_owned(),
+            personal: false,
+        }
+    }
+
+    /// Message history of a personal account. Use a page-fetch transport.
+    pub fn for_personal(transport: T) -> Self {
+        ChatListing {
+            transport,
+            region: "consumer".to_owned(),
+            personal: true,
         }
     }
 
     fn conversations_url(&self) -> String {
+        if self.personal {
+            return crate::personal::CHATSVC_CONVERSATIONS.to_owned();
+        }
         format!(
             "https://teams.cloud.microsoft/api/chatsvc/{}/v1/users/ME/conversations",
             self.region
@@ -216,7 +231,13 @@ impl<T: MessageTransport> ChatListing<T> {
 }
 
 const REGIONAL_HOST_SUFFIX: &str = ".msg.teams.microsoft.com";
-const PROXY_HOSTS: [&str; 2] = ["teams.cloud.microsoft", "teams.microsoft.com"];
+const PROXY_HOSTS: [&str; 3] = [
+    "teams.cloud.microsoft",
+    "teams.microsoft.com",
+    "teams.live.com",
+];
+/// Named by the links of a personal account; like every link it is only read, never asked.
+const PERSONAL_HOST: &str = "msgapi.teams.live.com";
 
 /// The query of an older-page `link` of `conversation_id`'s message list, or, when the link is
 /// not followed, a description of its host and path shape without ids, tokens or query.
@@ -260,7 +281,9 @@ fn older_page_query(
             ["api", "chatsvc", region, "v1", rest @ ..] if !region.is_empty() => rest,
             _ => return Err(shape()),
         }
-    } else if host.ends_with(REGIONAL_HOST_SUFFIX) && host.len() > REGIONAL_HOST_SUFFIX.len() {
+    } else if host == PERSONAL_HOST
+        || host.ends_with(REGIONAL_HOST_SUFFIX) && host.len() > REGIONAL_HOST_SUFFIX.len()
+    {
         match segments.as_slice() {
             ["v1", rest @ ..] => rest,
             _ => return Err(shape()),

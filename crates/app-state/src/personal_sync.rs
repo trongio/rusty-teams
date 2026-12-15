@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use app_base::presence_link;
 
 use chatsvc::personal::{
     PersonalCookieTransport, conversations_page_url, fetch_conversations_page, fetch_messages,
@@ -19,11 +21,14 @@ use teams_core::native::{
     graph_member, graph_message,
 };
 use teams_core::{CoreEvent, chat_record, message_record};
+use tokio::sync::watch;
 
 use crate::backend::{BackendEvent, ConnectionState, EventSender};
 
 const CONNECT_RETRY: Duration = Duration::from_secs(8);
 const SYNC_INTERVAL: Duration = Duration::from_secs(8);
+/// Favorites, sections and reactions change rarely, mostly on another device.
+const ACCOUNT_INTERVAL: Duration = Duration::from_secs(60);
 const CONVERSATIONS_PAGE_SIZE: usize = 200;
 const MAX_CONVERSATION_PAGES: usize = 10;
 const OWNER_ROLE: &str = "admin";
@@ -39,6 +44,7 @@ const META_CSA_SYNC_TOKEN: &str = "personal.csa_sync_token.v2";
 struct SyncCache {
     rosters: HashMap<String, (String, Vec<NativeMember>, Option<Value>)>,
     full_conversations_synced: bool,
+    account_read_at: Option<Instant>,
 }
 
 /// The signed-in display name recorded by [`remember_me`], for the outbox's personal send
@@ -54,6 +60,8 @@ pub(crate) fn my_display_name(store: &Store) -> String {
 pub async fn supervise_personal(
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
+    activity: Option<watch::Receiver<bool>>,
+    unregister: presence_link::Unregister,
     events: EventSender,
 ) {
     let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
@@ -70,8 +78,18 @@ pub async fn supervise_personal(
     };
     // Lets the outbox send through the same page-fetch session once it is connected.
     let _ = events.send(BackendEvent::PersonalSession(session.clone()));
+    // Dropping the sender would take the account offline.
+    let _online =
+        activity.map(|activity| presence_link::start_personal(&session, activity, &unregister));
     let mut cache = SyncCache::default();
     loop {
+        if cache
+            .account_read_at
+            .is_none_or(|at| at.elapsed() >= ACCOUNT_INTERVAL)
+        {
+            cache.account_read_at = Some(Instant::now());
+            tokio::spawn(read_account(session.clone(), store.clone(), events.clone()));
+        }
         match sync_once(&session, &store, &events, &mut cache).await {
             Ok(()) => {
                 let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
@@ -86,6 +104,40 @@ pub async fn supervise_personal(
         }
         tokio::time::sleep(SYNC_INTERVAL).await;
     }
+}
+
+/// Chat folders with the Favorites, and the account's reaction and section settings.
+async fn read_account(session: Session, store: Arc<Store>, events: EventSender) {
+    let folders = teams_core::refresh_personal_folders(&session, &store).await;
+    let settings =
+        teams_core::refresh_personal_settings(PersonalCookieTransport::new(&session), &store).await;
+    let mut changed = false;
+    for (what, outcome) in [("folders", folders), ("settings", settings)] {
+        match outcome {
+            Ok(different) => changed |= different,
+            Err(error) => crate::diagnostics::record(format!("personal {what}: {error}")),
+        }
+    }
+    if changed {
+        let _ = events.send(BackendEvent::Core(CoreEvent::FoldersChanged));
+    }
+}
+
+/// Names the pass did not bring come from the store. Without them a member would be saved as
+/// unknown and get the name back a moment later, which shows as flickering initials.
+fn fill_known_names(store: &Store, hints: &mut HashMap<String, String>) {
+    hints.retain(|_, name| !is_placeholder_name(name));
+    let mut unnamed: Vec<String> = store
+        .recent_chats(TRACKED_CHATS)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|chat| chat.members)
+        .filter_map(|member| member.user_id)
+        .filter(|user_id| !hints.contains_key(user_id))
+        .collect();
+    unnamed.sort();
+    unnamed.dedup();
+    hints.extend(store.display_names(&unnamed).unwrap_or_default());
 }
 
 async fn sync_once(
@@ -144,6 +196,7 @@ async fn sync_once(
     };
     let (updates, conversations) = conversations;
     collect_name_hints_from_conversations(&conversations, &mut name_hints);
+    fill_known_names(store, &mut name_hints);
 
     let my_user_id = store.meta(META_USER_ID).ok().flatten().unwrap_or_default();
     let stored = StoredChats::load(store);
@@ -687,6 +740,7 @@ async fn fetch_changed_messages(
             })
             .collect();
         if !records.is_empty() {
+            let _ = teams_core::note_personal_gap(store, &chat.id, &records);
             let _ = store.upsert_messages(&records);
             let _ = events.send(BackendEvent::Core(CoreEvent::MessagesChanged {
                 conversation_id: chat.id.clone(),

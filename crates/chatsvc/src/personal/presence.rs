@@ -10,23 +10,27 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use session::{ApiResponse, Method, Request};
+use session::{ApiResponse, Method, Request, Scope, Session};
 
 use super::cookie_fetch::PersonalCookieTransport;
 use super::protocol::{PersonalOperation, PersonalProtocol};
-use crate::error::Result as ChatResult;
+use crate::cards::CardTransport;
+use crate::error::{Error, Result as ChatResult};
 use crate::messages::{MessageTransport, ensure_success};
-use crate::presence::{MAX_PRESENCE_IDS, UserPresence};
+use crate::presence::{MAX_PRESENCE_IDS, PresenceService, UserPresence};
 
 pub const PERSONAL_PRESENCE_URL: &str = "https://presence.teams.live.com/v1/presence/getpresence/";
 /// The global host redirects an account to its region, and a browser refuses that redirect for a
 /// request with these headers (`PreflightMissingAllowOriginHeader`). The region is then asked directly.
-const PRESENCE_URLS: [&str; 4] = [
-    PERSONAL_PRESENCE_URL,
-    "https://noam.presence.teams.live.com/v1/presence/getpresence/",
-    "https://emea.presence.teams.live.com/v1/presence/getpresence/",
-    "https://apac.presence.teams.live.com/v1/presence/getpresence/",
+const PRESENCE_HOSTS: [&str; 4] = [
+    "https://presence.teams.live.com",
+    "https://noam.presence.teams.live.com",
+    "https://emea.presence.teams.live.com",
+    "https://apac.presence.teams.live.com",
 ];
+/// Where [`PresenceService`] sends without a discovered endpoint; [`PersonalPresenceTransport`]
+/// moves its requests to the personal hosts.
+const WORK_HOST: &str = "https://presence.teams.microsoft.com";
 /// Index of the host that answered last, tried first the next time.
 static ANSWERING_HOST: AtomicUsize = AtomicUsize::new(0);
 /// The consumer web client sends this; the service answers 400 with
@@ -76,19 +80,29 @@ pub async fn presences(
     Ok(found)
 }
 
-/// Asks the host that answered last, then the others while the browser blocks the request
-/// (status 0). Any real answer, also an error, ends the search.
 async fn ask_presence<T: MessageTransport>(
     transport: &T,
     mris: &[String],
 ) -> ChatResult<ApiResponse> {
+    ask_region(transport, getpresence_request(mris)).await
+}
+
+/// Asks the host that answered last, then the others while the browser blocks the request
+/// (status 0). Any real answer, also an error, ends the search.
+async fn ask_region<T: MessageTransport>(
+    transport: &T,
+    request: Request,
+) -> ChatResult<ApiResponse> {
+    let Some(path) = request.url.strip_prefix(PRESENCE_HOSTS[0]) else {
+        return Err(Error::UnexpectedAnswer("not a presence request".into()));
+    };
     let first = ANSWERING_HOST.load(Ordering::Relaxed);
     let mut blocked = None;
-    for step in 0..PRESENCE_URLS.len() {
-        let index = (first + step) % PRESENCE_URLS.len();
+    for step in 0..PRESENCE_HOSTS.len() {
+        let index = (first + step) % PRESENCE_HOSTS.len();
         let request = Request {
-            url: PRESENCE_URLS[index].to_owned(),
-            ..getpresence_request(mris)
+            url: format!("{}{path}", PRESENCE_HOSTS[index]),
+            ..request.clone()
         };
         let answer = transport.send(request).await?;
         if answer.status != 0 {
@@ -100,6 +114,36 @@ async fn ask_presence<T: MessageTransport>(
         blocked.get_or_insert(answer);
     }
     Ok(blocked.expect("at least one host was asked"))
+}
+
+/// Carries [`PresenceService`] requests (own status, endpoint, activity) for a personal account.
+pub struct PersonalPresenceTransport {
+    transport: PersonalCookieTransport,
+}
+
+pub fn presence_service(session: &Session) -> PresenceService<PersonalPresenceTransport> {
+    PresenceService::with_transport(PersonalPresenceTransport {
+        transport: PersonalCookieTransport::new(session),
+    })
+}
+
+impl CardTransport for PersonalPresenceTransport {
+    async fn send(&self, request: Request, _scope: Scope) -> ChatResult<ApiResponse> {
+        ask_region(&self.transport, personal_request(request)?).await
+    }
+}
+
+fn personal_request(mut request: Request) -> ChatResult<Request> {
+    let path = request
+        .url
+        .strip_prefix(WORK_HOST)
+        .ok_or_else(|| Error::UnexpectedAnswer("not a presence request".into()))?;
+    request.url = format!("{}{path}", PRESENCE_HOSTS[0]);
+    request.headers.push((
+        CONSUMER_CLIENT_TYPE_HEADER.to_owned(),
+        CONSUMER_CLIENT_TYPE.to_owned(),
+    ));
+    Ok(request)
 }
 
 pub fn parse_presences(body: &Value) -> Vec<UserPresence> {
@@ -137,6 +181,23 @@ pub fn parse_presences(body: &Value) -> Vec<UserPresence> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_status_requests_move_to_the_personal_host() {
+        let request = personal_request(Request::get(
+            "https://presence.teams.microsoft.com/v1/me/forceavailability/",
+        ))
+        .unwrap();
+        assert_eq!(
+            request.url,
+            "https://presence.teams.live.com/v1/me/forceavailability/"
+        );
+        assert!(request.headers.contains(&(
+            CONSUMER_CLIENT_TYPE_HEADER.to_owned(),
+            CONSUMER_CLIENT_TYPE.to_owned()
+        )));
+        assert!(personal_request(Request::get("https://evil.example/v1/me/")).is_err());
+    }
 
     /// Only the host with this name reaches a server, as for an account of that region.
     struct Region(&'static str);

@@ -368,7 +368,14 @@ async fn supervise(
 ) {
     let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
     if matches!(context, TeamsContext::Personal) {
-        crate::personal_sync::supervise_personal(store, transport, events).await;
+        crate::personal_sync::supervise_personal(
+            store,
+            transport,
+            ringable.then_some(activity),
+            presence,
+            events,
+        )
+        .await;
         return;
     }
     let refusal = RefusalOnce {

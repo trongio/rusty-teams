@@ -53,6 +53,7 @@ pub mod outgoing;
 pub mod own_status;
 pub mod pending_rows;
 pub mod people;
+pub mod personal_actions;
 pub mod personal_files;
 mod personal_sync;
 pub mod post_follow;

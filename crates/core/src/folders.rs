@@ -578,6 +578,89 @@ fn from_record(record: FolderRecord) -> ChatFolder {
     }
 }
 
+/// One change to the chat folders of a personal account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonalFolderChange {
+    Place {
+        conversation_id: String,
+        folder_id: String,
+        index: Option<usize>,
+    },
+    Remove {
+        conversation_id: String,
+        folder_id: String,
+    },
+    Expand {
+        folder_id: String,
+        expanded: bool,
+    },
+    Folder(FolderChange),
+}
+
+/// Reads and writes take turns, so a read begun before a write cannot bring the old state back.
+static PERSONAL_FOLDERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Reads the folders of a personal account into the store; true when they changed.
+pub async fn refresh_personal_folders(session: &Session, store: &Store) -> Result<bool> {
+    let _turn = PERSONAL_FOLDERS.lock().await;
+    let folders = Pins::for_personal(session).folders().await?;
+    keep_personal_folders(store, folders)
+}
+
+pub async fn change_personal_folders(
+    session: &Session,
+    store: &Store,
+    change: PersonalFolderChange,
+) -> Result<()> {
+    let _turn = PERSONAL_FOLDERS.lock().await;
+    let pins = Pins::for_personal(session);
+    let folders = match &change {
+        PersonalFolderChange::Place {
+            conversation_id,
+            folder_id,
+            index,
+        } => {
+            pins.move_to_folder(conversation_id, folder_id, *index)
+                .await?
+        }
+        PersonalFolderChange::Remove {
+            conversation_id,
+            folder_id,
+        } => pins.remove_from_folder(conversation_id, folder_id).await?,
+        PersonalFolderChange::Expand {
+            folder_id,
+            expanded,
+        } => {
+            pins.set_folder_expanded(folder_id, *expanded).await?;
+            return Ok(());
+        }
+        PersonalFolderChange::Folder(FolderChange::Create { name }) => {
+            pins.create_folder(name).await?
+        }
+        PersonalFolderChange::Folder(FolderChange::Rename { folder_id, name }) => {
+            pins.rename_folder(folder_id, name).await?
+        }
+        PersonalFolderChange::Folder(FolderChange::Delete { folder_id }) => {
+            pins.delete_folder(folder_id).await?
+        }
+        PersonalFolderChange::Folder(FolderChange::Move {
+            folder_id,
+            target_folder_id,
+        }) => pins.move_folder(folder_id, target_folder_id).await?,
+    };
+    keep_personal_folders(store, folders)?;
+    Ok(())
+}
+
+fn keep_personal_folders(store: &Store, folders: chatsvc::Folders) -> Result<bool> {
+    let records: Vec<FolderRecord> = convert(folders).iter().map(to_record).collect();
+    let changed = store.folders()? != records;
+    if changed {
+        store.replace_folders(&records, &[])?;
+    }
+    Ok(changed)
+}
+
 pub fn stored_section_settings(store: &Store) -> ChatSectionSettings {
     let read = |key: &str| {
         store

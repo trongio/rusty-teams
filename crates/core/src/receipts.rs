@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use chatsvc::messages::MessageTransport;
+use chatsvc::receipts::Receipts;
 use chatsvc::{EventKind, MemberHorizon, MessageEvent, StatusEvent, StatusKind};
 use chrono::{DateTime, Utc};
-use store::{MessageRecord, ReadHorizonRecord};
+use store::{MessageRecord, ReadHorizonRecord, Store};
 
 use crate::engine::{Conversation, MEETING_CHAT_KIND, META_USER_ID, SyncEngine};
 use crate::error::Result;
@@ -168,6 +170,46 @@ fn state_of(receipts: &ConversationReceipts, record: &MessageRecord) -> ReceiptS
         readers,
         total_others: receipts.total_others,
     }
+}
+
+/// The read positions of one personal chat as stored, for a conversation without an engine.
+pub struct PersonalReceipts(Option<ConversationReceipts>);
+
+impl PersonalReceipts {
+    pub fn load(store: &Store, conversation_id: &str) -> Self {
+        let load = || {
+            let horizons = store.read_horizons(conversation_id).ok()?;
+            let my_user_id = store.meta(META_USER_ID).ok()??;
+            let members = store.chat(conversation_id).ok()??.members;
+            build(&my_user_id, &horizons, &members)
+        };
+        PersonalReceipts(load())
+    }
+
+    pub fn state(&self, record: &MessageRecord) -> ReceiptState {
+        self.0
+            .as_ref()
+            .map_or(ReceiptState::Unknown, |receipts| state_of(receipts, record))
+    }
+}
+
+/// Reads who read how far in a personal chat into the store; true when that changed.
+pub async fn refresh_personal_receipts<T: MessageTransport>(
+    transport: T,
+    store: &Store,
+    conversation_id: &str,
+) -> Result<bool> {
+    let horizons: Vec<ReadHorizonRecord> = Receipts::for_personal(transport)
+        .consumption_horizons(conversation_id)
+        .await?
+        .into_iter()
+        .map(stored_horizon)
+        .collect();
+    let changed = store.read_horizons(conversation_id)? != horizons;
+    if changed {
+        store.set_read_horizons(conversation_id, &horizons)?;
+    }
+    Ok(changed)
 }
 
 impl<R: Remote> SyncEngine<R> {

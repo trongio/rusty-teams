@@ -700,6 +700,14 @@ impl AppState {
             drop(crate::runtime::spawn(async move {
                 engine.set_folder_expanded(&folder_id, expanded).await
             }));
+        } else if let Some(session) = self.writable_personal_session() {
+            let change = teams_core::PersonalFolderChange::Expand {
+                folder_id: folder_id.to_owned(),
+                expanded,
+            };
+            drop(crate::runtime::spawn(
+                self.personal_folder_write(session, change),
+            ));
         }
     }
 
@@ -727,6 +735,23 @@ impl AppState {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(session) = self.writable_personal_session() {
+            let mut updated = self.directory.section_settings;
+            updated.set(section, enabled);
+            self.apply_section_settings(updated, cx);
+            let setting = teams_core::PersonalSetting::Section(section, enabled);
+            let write = self.personal_setting_write(session, setting);
+            return self.run_chat_action(
+                app_base::ui_locale::tr("state.label.chat_list_setting"),
+                write,
+                |state, cx| {
+                    let stored = teams_core::stored_section_settings(&state.store);
+                    state.apply_section_settings(stored, cx);
+                },
+                |_, _| {},
+                cx,
+            );
+        }
         let Some(engine_or_demo) = self.chat_action_engine(cx) else {
             return;
         };
@@ -750,6 +775,21 @@ impl AppState {
     }
 
     pub fn set_skin_tone(&mut self, tone: u8, cx: &mut Context<Self>) {
+        if let Some(session) = self.writable_personal_session() {
+            let previous = teams_core::skin_tone(&self.store);
+            let _ = teams_core::store_account_skin_tone(&self.store, tone);
+            let setting = teams_core::PersonalSetting::SkinTone(tone);
+            let write = self.personal_setting_write(session, setting);
+            return self.run_chat_action(
+                app_base::ui_locale::tr("state.label.skin_tone"),
+                write,
+                move |state, _| {
+                    let _ = teams_core::store_account_skin_tone(&state.store, previous);
+                },
+                |_, _| {},
+                cx,
+            );
+        }
         let Some(engine_or_demo) = self.chat_action_engine(cx) else {
             return;
         };
@@ -1401,6 +1441,15 @@ impl AppState {
                             state.apply_personal_presence(updates, cx);
                         });
                     }
+                    RealtimeEvent::Message(event)
+                        if event.kind == chatsvc::EventKind::ReadReceipt =>
+                    {
+                        if let Some(conversation_id) = event.conversation_id {
+                            let _ = this.update(cx, |state, cx| {
+                                state.refresh_personal_receipts(&conversation_id, cx);
+                            });
+                        }
+                    }
                     RealtimeEvent::Status(status) if status.kind != StatusKind::Connected => {
                         crate::diagnostics::record(format!(
                             "personal realtime: {:?} {}",
@@ -1538,6 +1587,35 @@ impl AppState {
                     cx.emit(AppEvent::Sidebar);
                     cx.notify();
                 });
+            }
+        } else if let Some(session) = self.writable_personal_session() {
+            let conversation_id = conversation_id.to_owned();
+            let change = match (folder_id, previous_folder) {
+                (Some(folder_id), _) => Some(teams_core::PersonalFolderChange::Place {
+                    conversation_id,
+                    folder_id: folder_id.to_owned(),
+                    index,
+                }),
+                (None, Some(folder_id)) => Some(teams_core::PersonalFolderChange::Remove {
+                    conversation_id,
+                    folder_id,
+                }),
+                (None, None) => None,
+            };
+            if let Some(change) = change {
+                let write = self.personal_folder_write(session, change);
+                let reload = |state: &mut Self, cx: &mut Context<Self>| {
+                    state.reload_directory();
+                    cx.emit(AppEvent::Sidebar);
+                    cx.notify();
+                };
+                self.run_chat_action(
+                    app_base::ui_locale::tr("sidebar.favorites"),
+                    write,
+                    reload,
+                    reload,
+                    cx,
+                );
             }
         }
         cx.emit(AppEvent::Sidebar);
@@ -2116,6 +2194,7 @@ impl AppState {
                 self.resend_pending_receipts(&session);
                 self.start_personal_realtime(session, cx);
                 self.resend_outbox(cx);
+                self.refresh_own_status(cx);
                 cx.emit(AppEvent::Directory);
             }
         }

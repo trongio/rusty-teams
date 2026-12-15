@@ -282,7 +282,13 @@ fn status_menu(
             move |submenu, window, cx| state_menu(submenu, window, cx, &submenu_context),
         )
         .item(pause_item(&context.app, window, cx))
-        .item(work_location_item(context, window, cx))
+        .map(|popup| {
+            if context.app.read(cx).mode.capabilities().work_presence {
+                popup.item(work_location_item(context, window, cx))
+            } else {
+                popup
+            }
+        })
         .item(
             PopupMenuItem::new(tr("status_menu.set_status_message"))
                 .icon(menu_icon(IconName::Pencil))
