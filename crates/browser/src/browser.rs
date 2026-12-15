@@ -21,6 +21,8 @@ const OPEN_TAB_TIMEOUT: Duration = Duration::from_secs(10);
 const CDP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a fresh browser may take to show its first tab.
 const START_TAB_WAIT: Duration = Duration::from_secs(3);
+/// How often a stopped browser's profile lock is looked at.
+const LOCK_POLL: Duration = Duration::from_millis(20);
 /// How long Firefox gets to answer `browser.close`.
 const QUIT_ANSWER: Duration = Duration::from_secs(2);
 /// How long Firefox gets to quit by itself after `browser.close` before SIGTERM. Firefox 162 on
@@ -1144,9 +1146,24 @@ impl Browser {
                 seconds: timeouts.stop.as_secs(),
             });
         }
-        // the profile lock is released a moment after the debugging port closes
-        tokio::time::sleep(timeouts.profile_release).await;
+        self.wait_until_profile_released().await;
         Ok(())
+    }
+
+    /// The profile lock is released a moment after the debugging port closes. Chromium's lock can
+    /// be looked at on Linux and macOS; anywhere else only waiting the whole time is safe.
+    async fn wait_until_profile_released(&self) {
+        let config = &self.inner.config;
+        let limit = self.inner.timeouts.profile_release;
+        if self.inner.bidi.is_some() || !config.platform.uses_unix_paths() {
+            return tokio::time::sleep(limit).await;
+        }
+        let deadline = tokio::time::Instant::now() + limit;
+        while crate::process::profile_locked(&config.profile)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(LOCK_POLL).await;
+        }
     }
 }
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 use browser::{
     App, BrowserError, BrowserEvent, LoginState, Mode, RendererState, Watchdog, WatchdogConfig,
 };
-use common::harness;
+use common::{harness, harness_with_profile_release};
 use tokio::sync::mpsc::Receiver;
 
 const TEAMS: &str = "https://teams.cloud.microsoft/";
@@ -245,6 +245,30 @@ async fn stop_closes_the_browser_over_cdp() {
     harness.browser.stop().await.unwrap();
     assert!(!harness.browser.is_running().await);
     harness.browser.stop().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_waits_for_the_profile_lock_and_no_longer() {
+    let limit = Duration::from_secs(5);
+    let harness = harness_with_profile_release(limit).await;
+    let profile = std::path::PathBuf::from(&harness.browser.config().profile);
+    std::fs::create_dir_all(&profile).unwrap();
+    let lock = profile.join("SingletonLock");
+    std::os::unix::fs::symlink("my-host-name-363277", &lock).unwrap();
+    harness.browser.ensure_running().await.unwrap();
+
+    let held = Duration::from_millis(300);
+    let release = lock.clone();
+    let started = std::time::Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(held).await;
+        std::fs::remove_file(release).unwrap();
+    });
+    harness.browser.stop().await.unwrap();
+    assert!(!lock.is_symlink());
+    assert!(started.elapsed() >= held);
+    assert!(started.elapsed() < limit);
 }
 
 #[tokio::test]

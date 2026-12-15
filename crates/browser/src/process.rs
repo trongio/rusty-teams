@@ -127,6 +127,15 @@ fn localhost_listener(platform: Platform, port: u16) -> Result<Listener, Browser
     }
 }
 
+/// True while a Chromium holds `profile`. The lock is a link to a name that is no file, so it is
+/// looked at without following it.
+pub(crate) fn profile_locked(profile: &str) -> bool {
+    Path::new(profile)
+        .join("SingletonLock")
+        .symlink_metadata()
+        .is_ok()
+}
+
 /// PID of the Chromium that holds `profile`: its `SingletonLock` links to `<host>-<pid>`.
 fn profile_lock_pid(profile: &str) -> Option<u32> {
     let target = std::fs::read_link(Path::new(profile).join("SingletonLock")).ok()?;
@@ -508,6 +517,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(profile_lock_pid(profile), Some(363277));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_is_locked_while_its_lock_link_is_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().to_str().unwrap();
+        let lock = directory.path().join("SingletonLock");
+        assert!(!profile_locked(profile));
+        std::os::unix::fs::symlink("my-host-name-363277", &lock).unwrap();
+        assert!(profile_locked(profile));
+        std::fs::remove_file(&lock).unwrap();
+        assert!(!profile_locked(profile));
     }
 
     #[test]

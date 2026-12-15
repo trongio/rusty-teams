@@ -389,6 +389,10 @@ pub struct Harness {
 }
 
 pub async fn harness() -> Harness {
+    harness_with_profile_release(Duration::from_millis(10)).await
+}
+
+pub async fn harness_with_profile_release(profile_release: Duration) -> Harness {
     let directory = tempfile::tempdir().unwrap();
     let mock = MockChrome::new().await;
     let to_local = |path: &str| path.to_owned();
@@ -414,7 +418,7 @@ pub async fn harness() -> Harness {
         stop: Duration::from_secs(1),
         probe: Duration::from_millis(200),
         poll: Duration::from_millis(20),
-        profile_release: Duration::from_millis(10),
+        profile_release,
         msal_key: Duration::from_millis(20),
         jitter_min: Duration::from_millis(5),
         jitter_max: Duration::from_millis(20),
