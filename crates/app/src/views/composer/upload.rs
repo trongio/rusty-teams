@@ -9,7 +9,7 @@ use super::UploadHandle;
 
 use super::super::attachment_tray::{
     Destination, DoneFile, JobKind, LoadedFile, MAX_ATTACHMENTS, PasteAction, UploadJob,
-    UploadResult, Uploader, discard_uploaded, names_of, paste_action, pasted_image_name,
+    UploadResult, Uploader, discard_uploaded, end_of, names_of, paste_action, pasted_image_name,
     prepare_fetched_image, prepare_pasted_image, read_attachment,
 };
 use crate::remote_image::RemoteImage;
@@ -162,7 +162,23 @@ impl Composer {
     pub(super) fn destination(&self, cx: &App) -> Destination {
         Destination::of(self.conversation_id.as_deref(), &self.app.read(cx).store)
     }
+    /// Uploads whose end a sent message could not wait for, as in the demo.
+    pub(super) fn has_unfollowed_upload(&self) -> bool {
+        self.tray
+            .uploading_ids()
+            .iter()
+            .any(|id| !self.upload_ends.contains_key(id))
+    }
+    /// Files still uploading go on with the message that was just sent.
+    pub(super) fn hand_over_uploads(&mut self) {
+        for id in self.tray.uploading_ids() {
+            self.uploads.remove(&id);
+            self.upload_ends.remove(&id);
+            self.sent_uploads.insert(id);
+        }
+    }
     pub(super) fn cancel_uploads(&mut self) {
+        self.upload_ends.clear();
         for (_, handle) in self.uploads.drain() {
             handle.cancel();
         }
@@ -455,45 +471,41 @@ impl Composer {
         let id = job.id;
         let (event_sender, mut event_receiver) =
             tokio::sync::mpsc::unbounded_channel::<UploadEvent>();
-        let finished_sender = event_sender.clone();
+        // A message sent before the upload ends waits on this, also after the composer moved on.
+        let (end_sender, end_receiver) = tokio::sync::watch::channel(None);
+        self.upload_ends.insert(id, end_receiver);
         let (_, handle) = runtime::spawn_abortable(async move {
-            let result = async {
-                let uploaded = match job.kind {
-                    JobKind::Upload => {
-                        let progress_sender = event_sender.clone();
-                        let uploaded = uploader
-                            .upload(&conversation_id, &job.name, &job.bytes, move |percent| {
-                                let _ = progress_sender.send(UploadEvent::Progress(percent));
-                            })
-                            .await;
-                        match uploaded {
-                            Ok(uploaded) => {
+            let result = match job.kind {
+                JobKind::Upload => {
+                    uploader
+                        .upload_and_share(
+                            &conversation_id,
+                            &job.name,
+                            &job.bytes,
+                            |percent| {
+                                let _ = event_sender.send(UploadEvent::Progress(percent));
+                            },
+                            |uploaded| {
                                 let _ = event_sender.send(UploadEvent::Uploaded(uploaded.clone()));
-                                uploaded
-                            }
-                            Err(error) => {
-                                app_base::diagnostics::record(format!(
-                                    "attachments: upload failed: {error}"
-                                ));
-                                return UploadResult::Failed;
-                            }
-                        }
-                    }
-                    JobKind::Share(uploaded) => uploaded,
-                };
-                let Some(reference) = uploader.reference(&uploaded) else {
-                    return UploadResult::Failed;
-                };
-                let end = uploader.share(&conversation_id, &uploaded).await;
-                super::super::attachment_tray::result_of_share(uploaded, reference, end)
-            }
-            .await;
-            let _ = finished_sender.send(UploadEvent::Finished(result));
+                            },
+                        )
+                        .await
+                }
+                JobKind::Share(uploaded) => {
+                    uploader.share_uploaded(&conversation_id, uploaded).await
+                }
+            };
+            end_sender.send_replace(Some(end_of(&result)));
+            let _ = event_sender.send(UploadEvent::Finished(result));
         });
         self.uploads.insert(id, UploadHandle::Network(handle));
         cx.spawn(async move |this, cx| {
             while let Some(event) = event_receiver.recv().await {
                 let updated = this.update(cx, |this, cx| {
+                    // Its message has it now: the missing tray item does not make it an orphan.
+                    if this.sent_uploads.contains(&id) {
+                        return;
+                    }
                     let orphan = match event {
                         UploadEvent::Progress(percent) => {
                             this.tray.set_progress(id, percent);
@@ -551,6 +563,7 @@ impl Composer {
     }
     pub(super) fn finish_upload(&mut self, id: u64, result: UploadResult) -> Option<UploadedFile> {
         self.uploads.remove(&id);
+        self.upload_ends.remove(&id);
         self.tray.finish_upload(id, result)
     }
     pub(super) fn finish_upload_in_demo(

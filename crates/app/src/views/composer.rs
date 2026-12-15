@@ -235,6 +235,8 @@ pub struct Composer {
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tray: AttachmentTray,
     uploads: HashMap<u64, UploadHandle>,
+    upload_ends: HashMap<u64, tokio::sync::watch::Receiver<Option<crate::outgoing::UploadEnd>>>,
+    sent_uploads: HashSet<u64>,
     demo_failed: HashSet<u64>,
     carry_images_into: Option<String>,
     draft_save: Option<Task<()>>,
@@ -389,6 +391,8 @@ impl Composer {
             composer_bounds: Rc::new(Cell::new(None)),
             tray: AttachmentTray::default(),
             uploads: HashMap::new(),
+            upload_ends: HashMap::new(),
+            sent_uploads: HashSet::new(),
             demo_failed: HashSet::new(),
             carry_images_into: None,
             draft_save: None,
@@ -1147,7 +1151,17 @@ impl Composer {
     }
 
     fn outgoing(&self, cx: &App) -> Option<Outgoing> {
-        self.can_send(cx).then(|| self.compose(cx))
+        if !self.can_send(cx) {
+            return None;
+        }
+        let mut outgoing = self.compose(cx);
+        if self.editing.is_none() {
+            let uploading = self
+                .tray
+                .pending_files(|id| self.upload_ends.get(&id).cloned());
+            outgoing.files.extend(uploading);
+        }
+        Some(outgoing)
     }
 
     fn compose(&self, cx: &App) -> Outgoing {
@@ -1226,7 +1240,9 @@ impl Composer {
         if self.editing.is_some() {
             return has_text;
         }
-        (has_text || self.has_attachments(cx)) && !self.tray.blocks_send()
+        (has_text || self.has_attachments(cx))
+            && !self.tray.blocks_send()
+            && !self.has_unfollowed_upload()
     }
 
     fn has_attachments(&self, cx: &App) -> bool {
@@ -1282,6 +1298,7 @@ impl Composer {
         self.load_draft(Draft::default(), InputContent::new(""), window, cx);
         self.mention_inputs.clear();
         if self.editing.is_none() {
+            self.hand_over_uploads();
             self.tray.clear();
             self.clear_stored_draft(cx);
         }

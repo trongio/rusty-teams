@@ -245,9 +245,15 @@ async fn resend(
     Err(failure)
 }
 
+/// The app closed while the file of this message was uploading; its bytes are gone with it.
+fn upload_interrupted() -> String {
+    app_base::ui_locale::tr("state.outbox.upload_interrupted")
+}
+
 async fn resend_record(engine: &Arc<Engine>, record: OutboxRecord) {
     let store = engine.store();
     let outcome = match outgoing_of(&record) {
+        Some(outgoing) if outgoing.waits_for_uploads() => Err(upload_interrupted()),
         Some(outgoing) => resend(engine, &record, &outgoing).await,
         None => Err(app_base::ui_locale::tr("state.outbox.unreadable")),
     };
@@ -500,6 +506,7 @@ async fn personal_resend_record(
     display_name: &str,
 ) {
     let outcome = match outgoing_of(&record) {
+        Some(outgoing) if outgoing.waits_for_uploads() => Err(upload_interrupted()),
         Some(outgoing) => {
             personal_resend(session, messages, store, &record, &outgoing, display_name).await
         }

@@ -16,6 +16,7 @@ use crate::format;
 use crate::i18n::{tr, tr_with};
 use crate::inline_image::{InlineFormat, image_dimensions, sniff_inline_format};
 pub use crate::outgoing::{InlineImage, OutgoingFile, OutgoingImage};
+use crate::outgoing::{Outgoing, PendingUpload, UploadEnd};
 use crate::remote_image::{RemoteImage, image_source};
 use crate::theme;
 
@@ -226,8 +227,20 @@ impl TrayItem {
         match &self.kind {
             ItemKind::Reading => true,
             ItemKind::Image { .. } | ItemKind::Remote(_) => false,
-            ItemKind::File { upload, .. } => !matches!(upload, UploadState::Done(_)),
+            ItemKind::File { upload, .. } => {
+                matches!(upload, UploadState::Failed | UploadState::ShareFailed(_))
+            }
         }
+    }
+
+    fn is_uploading(&self) -> bool {
+        matches!(
+            &self.kind,
+            ItemKind::File {
+                upload: UploadState::Uploading(_) | UploadState::Sharing(_),
+                ..
+            }
+        )
     }
 }
 
@@ -333,6 +346,43 @@ impl AttachmentTray {
 
     pub fn blocks_send(&self) -> bool {
         self.items.iter().any(TrayItem::blocks_send)
+    }
+
+    pub fn uploading_ids(&self) -> Vec<u64> {
+        self.items
+            .iter()
+            .filter(|item| item.is_uploading())
+            .map(|item| item.id)
+            .collect()
+    }
+
+    /// Files that go out with a message while they still upload.
+    pub fn pending_files(
+        &self,
+        end_of: impl Fn(u64) -> Option<tokio::sync::watch::Receiver<Option<UploadEnd>>>,
+    ) -> Vec<OutgoingFile> {
+        self.items
+            .iter()
+            .filter(|item| item.is_uploading())
+            .filter_map(|item| match &item.kind {
+                ItemKind::File { bytes, .. } => Some(OutgoingFile {
+                    name: item.name.clone(),
+                    size: item.size,
+                    kind: FileKind::from_name(&item.name),
+                    reference: FileReference {
+                        attachment_id: String::new(),
+                        content_url: String::new(),
+                        name: item.name.clone(),
+                    },
+                    uploaded: None,
+                    pending: Some(PendingUpload {
+                        bytes: bytes.clone(),
+                        end: end_of(item.id)?,
+                    }),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     fn push(&mut self, name: String, size: u64, kind: ItemKind) -> u64 {
@@ -582,15 +632,19 @@ impl AttachmentTray {
             })
             .collect();
         for file in files {
+            let bytes = file.pending.as_ref().map(|pending| pending.bytes.clone());
             self.push(
                 file.name.clone(),
                 file.size,
                 ItemKind::File {
-                    bytes: Arc::new(Vec::new()),
-                    upload: UploadState::Done(DoneFile {
-                        reference: file.reference.clone(),
-                        uploaded: file.uploaded.clone(),
-                    }),
+                    bytes: bytes.unwrap_or_default(),
+                    upload: match file.is_uploaded() {
+                        true => UploadState::Done(DoneFile {
+                            reference: file.reference.clone(),
+                            uploaded: file.uploaded.clone(),
+                        }),
+                        false => UploadState::Failed,
+                    },
                     sent_as_file: false,
                 },
             );
@@ -635,6 +689,7 @@ impl AttachmentTray {
                     kind: FileKind::from_name(&item.name),
                     reference: done.reference.clone(),
                     uploaded: done.uploaded.clone(),
+                    pending: None,
                 }),
                 _ => None,
             })
@@ -653,6 +708,41 @@ pub fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+pub(crate) fn end_of(result: &UploadResult) -> UploadEnd {
+    match result {
+        UploadResult::Done(done) | UploadResult::NotShared(done) => {
+            Ok((done.reference.clone(), done.uploaded.clone()))
+        }
+        UploadResult::ShareFailed(_) | UploadResult::Failed => Err(()),
+    }
+}
+
+/// Uploads the files of a sent message again whose first upload failed.
+pub fn restart_failed_uploads(
+    outgoing: &mut Outgoing,
+    uploader: Option<Uploader>,
+    conversation_id: &str,
+) {
+    let Some(uploader) = uploader else {
+        return;
+    };
+    for file in outgoing.files.iter_mut().filter(|file| !file.is_uploaded()) {
+        let Some(pending) = file.pending.as_mut().filter(|pending| pending.has_failed()) else {
+            continue;
+        };
+        let (sender, end) = tokio::sync::watch::channel(None);
+        pending.end = end;
+        let (uploader, bytes) = (uploader.clone(), pending.bytes.clone());
+        let (conversation_id, name) = (conversation_id.to_owned(), file.name.clone());
+        drop(crate::runtime::spawn(async move {
+            let result = uploader
+                .upload_and_share(&conversation_id, &name, &bytes, |_| {}, |_| {})
+                .await;
+            sender.send_replace(Some(end_of(&result)));
+        }));
+    }
 }
 
 /// Where attached files go: the work account's Graph engine or a personal account's OneDrive.
@@ -687,6 +777,38 @@ impl Uploader {
                 state::personal_upload::upload(session, name, bytes, progress).await
             }
         }
+    }
+
+    pub(crate) async fn upload_and_share(
+        &self,
+        conversation_id: &str,
+        name: &str,
+        bytes: &[u8],
+        progress: impl Fn(u8) + Send + Sync,
+        uploaded: impl FnOnce(&UploadedFile) + Send,
+    ) -> UploadResult {
+        match self.upload(conversation_id, name, bytes, progress).await {
+            Ok(file) => {
+                uploaded(&file);
+                self.share_uploaded(conversation_id, file).await
+            }
+            Err(error) => {
+                app_base::diagnostics::record(format!("attachments: upload failed: {error}"));
+                UploadResult::Failed
+            }
+        }
+    }
+
+    pub(crate) async fn share_uploaded(
+        &self,
+        conversation_id: &str,
+        file: UploadedFile,
+    ) -> UploadResult {
+        let Some(reference) = self.reference(&file) else {
+            return UploadResult::Failed;
+        };
+        let end = self.share(conversation_id, &file).await;
+        result_of_share(file, reference, end)
     }
 
     pub fn reference(&self, file: &UploadedFile) -> Option<FileReference> {
@@ -1488,7 +1610,7 @@ pub(crate) mod tests {
         let (mut tray, id) = tray_with_file();
         tray.mark_uploaded(id, sample_upload());
         assert_eq!(chip_state(&tray.items()[0]).subtitle, "Uploading 100 %");
-        assert!(tray.blocks_send());
+        assert_eq!(tray.uploading_ids(), [id]);
         tray.set_progress(id, 10);
         assert_eq!(chip_state(&tray.items()[0]).progress, Some(100));
         assert_eq!(tray.remove(id), Some(sample_upload()));
@@ -1615,7 +1737,7 @@ pub(crate) mod tests {
                 .is_none()
         );
         assert!(matches!(tray.items()[1].kind, ItemKind::Image { .. }));
-        assert!(tray.blocks_send());
+        assert_eq!(tray.uploading_ids(), [ids[0]]);
     }
 
     #[test]
@@ -1648,14 +1770,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn upload_progress_then_done_unblocks_sending() {
+    fn upload_progress_then_done_gives_the_file() {
         let (mut tray, id) = tray_with_file();
         tray.set_progress(id, 42);
         assert_eq!(chip_state(&tray.items()[0]).subtitle, "Uploading 42 %");
         assert_eq!(chip_state(&tray.items()[0]).progress, Some(42));
-        assert!(tray.blocks_send());
+        assert_eq!(tray.uploading_ids(), [id]);
         tray.finish_upload(id, done("plan.pdf"));
-        assert!(!tray.blocks_send());
+        assert!(tray.uploading_ids().is_empty());
         assert_eq!(tray.outgoing_files().len(), 1);
         assert_eq!(
             tray.outgoing_files()[0].kind,

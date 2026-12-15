@@ -224,6 +224,7 @@ mod tests {
                     name: "plan.pdf".to_owned(),
                 },
                 uploaded: None,
+                pending: None,
             }],
             link_preview: Some(LinkPreview {
                 url: "https://a.example".to_owned(),

@@ -31,8 +31,51 @@ pub struct OutgoingFile {
     pub name: String,
     pub size: u64,
     pub kind: FileKind,
+    /// Without an address while the upload still runs.
     pub reference: FileReference,
     pub uploaded: Option<UploadedFile>,
+    #[serde(skip)]
+    pub pending: Option<PendingUpload>,
+}
+
+/// How an upload ended: the file the message names, or a failure.
+pub type UploadEnd = Result<(FileReference, Option<UploadedFile>), ()>;
+
+/// An upload that a message was sent ahead of. The bytes stay for another try.
+#[derive(Clone)]
+pub struct PendingUpload {
+    pub bytes: Arc<Vec<u8>>,
+    pub end: tokio::sync::watch::Receiver<Option<UploadEnd>>,
+}
+
+impl PendingUpload {
+    /// The upload ended without a file, or its task is gone.
+    pub fn has_failed(&self) -> bool {
+        match &*self.end.borrow() {
+            Some(end) => end.is_err(),
+            None => self.end.has_changed().is_err(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingUpload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PendingUpload")
+    }
+}
+
+impl PartialEq for PendingUpload {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes)
+    }
+}
+
+impl Eq for PendingUpload {}
+
+impl OutgoingFile {
+    pub fn is_uploaded(&self) -> bool {
+        !self.reference.content_url.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +168,31 @@ impl Outgoing {
         ))
     }
 
+    pub fn waits_for_uploads(&self) -> bool {
+        self.files.iter().any(|file| !file.is_uploaded())
+    }
+
+    /// Fills in the files that were still uploading when the message was sent. An upload that
+    /// failed, or that ended with the app, fails the message: it never goes out without its file.
+    pub async fn finish_uploads(&mut self) -> teams_core::Result<()> {
+        for file in self.files.iter_mut().filter(|file| !file.is_uploaded()) {
+            let end = match &mut file.pending {
+                Some(pending) => match pending.end.wait_for(Option::is_some).await {
+                    Ok(end) => end.clone(),
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            let Some(Ok((reference, uploaded))) = end else {
+                return Err(teams_core::Error::Unsupported("the file was not uploaded"));
+            };
+            file.reference = reference;
+            file.uploaded = uploaded;
+            file.pending = None;
+        }
+        Ok(())
+    }
+
     pub fn has_attachments(&self) -> bool {
         !self.images.is_empty() || !self.files.is_empty()
     }
@@ -157,6 +225,74 @@ impl Outgoing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waiting_file(end: tokio::sync::watch::Receiver<Option<UploadEnd>>) -> Outgoing {
+        Outgoing {
+            draft: Draft::plain("see this"),
+            subject: None,
+            mentions: Vec::new(),
+            reply: None,
+            edit: None,
+            images: Vec::new(),
+            files: vec![OutgoingFile {
+                name: "plan.pdf".into(),
+                size: 4,
+                kind: FileKind::Pdf,
+                reference: FileReference {
+                    attachment_id: String::new(),
+                    content_url: String::new(),
+                    name: "plan.pdf".into(),
+                },
+                uploaded: None,
+                pending: Some(PendingUpload {
+                    bytes: Arc::new(b"%PDF".to_vec()),
+                    end,
+                }),
+            }],
+            link_preview: None,
+            importance: Default::default(),
+            banner: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_waits_for_its_upload_and_then_names_the_file() {
+        let (sender, end) = tokio::sync::watch::channel(None);
+        let mut outgoing = waiting_file(end);
+        assert!(outgoing.waits_for_uploads());
+        let waiting = tokio::spawn(async move {
+            outgoing.finish_uploads().await.unwrap();
+            outgoing
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        let reference = FileReference {
+            attachment_id: "A".into(),
+            content_url: "https://files.example/plan.pdf".into(),
+            name: "plan.pdf".into(),
+        };
+        sender.send_replace(Some(Ok((reference.clone(), None))));
+        let outgoing = waiting.await.unwrap();
+        assert!(!outgoing.waits_for_uploads());
+        assert_eq!(outgoing.extras().files, [reference]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_lost_upload_fails_the_message() {
+        let (sender, end) = tokio::sync::watch::channel(None);
+        let mut failed = waiting_file(end);
+        sender.send_replace(Some(Err(())));
+        assert!(failed.files[0].pending.as_ref().unwrap().has_failed());
+        assert!(failed.finish_uploads().await.is_err());
+        let (sender, end) = tokio::sync::watch::channel(None);
+        let mut lost = waiting_file(end);
+        drop(sender);
+        assert!(lost.files[0].pending.as_ref().unwrap().has_failed());
+        assert!(lost.finish_uploads().await.is_err());
+        // What the store keeps of it has no upload to wait for.
+        lost.files[0].pending = None;
+        assert!(lost.finish_uploads().await.is_err());
+    }
 
     #[test]
     fn each_code_block_gets_its_own_teams_marker() {

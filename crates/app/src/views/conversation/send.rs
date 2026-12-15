@@ -305,6 +305,12 @@ impl ConversationView {
             return;
         }
         let conversation_id = current.selection.conversation_id().to_owned();
+        let mut outgoing = outgoing;
+        super::super::attachment_tray::restart_failed_uploads(
+            &mut outgoing,
+            super::super::attachment_tray::Uploader::of(self.app.read(cx)),
+            &conversation_id,
+        );
         let (target, thread_root_id) = self.outbox_route(reply_root.clone());
         let created_at = Utc::now();
         self.push_pending(
@@ -350,11 +356,21 @@ impl ConversationView {
                 .clone()
                 .expect("personal_ready checked above");
             let store = store.clone();
-            let outgoing_for_send = outgoing.clone();
+            let mut outgoing_for_send = outgoing.clone();
+            let waiting_id = id.clone();
             let refresh_session = session.clone();
             let refresh_store = store.clone();
             let refresh_conversation = conversation_id.clone();
             let receiver = runtime::spawn(async move {
+                finish_uploads(
+                    &store,
+                    &waiting_id,
+                    &conversation_id,
+                    (target, None),
+                    &mut outgoing_for_send,
+                    created_at,
+                )
+                .await?;
                 deliver_personal(
                     &session,
                     &store,
@@ -396,7 +412,17 @@ impl ConversationView {
         };
 
         let (app, conversation) = (self.app.clone(), conversation_id.clone());
+        let waiting_id = id.clone();
         let receiver = runtime::spawn(async move {
+            finish_uploads(
+                &store,
+                &waiting_id,
+                &conversation_id,
+                (target, thread_root_id.as_deref()),
+                &mut outgoing,
+                created_at,
+            )
+            .await?;
             deliver(
                 &engine,
                 &conversation_id,
@@ -928,6 +954,33 @@ type SendResult = Result<teams_core::Result<Delivered>, tokio::sync::oneshot::er
 /// Hands the result to the conversation, or settles the outbox row itself when the conversation is
 /// gone: on Linux closing into the tray drops the window, and a reply still on its way would
 /// otherwise leave the row sending, shown again as unsent next to the delivered message.
+/// Waits for the files still uploading, then stores the message with them, so a restart before it
+/// is delivered sends it whole.
+async fn finish_uploads(
+    store: &store::Store,
+    id: &str,
+    conversation_id: &str,
+    (target, thread_root_id): (OutboxTarget, Option<&str>),
+    outgoing: &mut Outgoing,
+    created_at: DateTime<Utc>,
+) -> teams_core::Result<()> {
+    if !outgoing.waits_for_uploads() {
+        return Ok(());
+    }
+    outgoing.finish_uploads().await?;
+    if let Some(record) = outbox_record(
+        id,
+        conversation_id,
+        target,
+        thread_root_id,
+        outgoing,
+        created_at,
+    ) {
+        store.put_outbox(&record).ok();
+    }
+    Ok(())
+}
+
 fn settle_send(
     this: &WeakEntity<ConversationView>,
     app: &Entity<AppState>,

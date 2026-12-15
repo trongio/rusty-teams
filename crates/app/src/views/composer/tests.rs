@@ -134,6 +134,7 @@ fn extras_carry_image_bytes_with_their_mime_type_and_the_file_references() {
             size: 9,
             kind: FileKind::Pdf,
             uploaded: None,
+            pending: None,
             reference: teams_core::FileReference {
                 attachment_id: "guid".into(),
                 content_url: "https://files.example/plan.pdf".into(),
@@ -2047,7 +2048,7 @@ two https://c.d"
         cx.run_until_parked();
         cx.update(|cx| {
             let composer = composer.read(cx);
-            assert!(composer.tray.blocks_send());
+            assert!(composer.has_unfollowed_upload());
             assert!(!composer.can_send(cx));
         });
         cx.executor()

@@ -75,7 +75,10 @@ impl Composer {
         let state = self.app.read(cx);
         let conversation_id = self.conversation_id.as_deref().unwrap_or_default();
         let outgoing = self.compose(cx);
-        if state.mode.read_only && !state.mode.demo {
+        if !self.tray.uploading_ids().is_empty() {
+            // Teams keeps the scheduled message, so its files have to be there first.
+            Some(tr("composer.schedule.blocked_uploading"))
+        } else if state.mode.read_only && !state.mode.demo {
             Some(tr("composer.schedule.blocked_read_only"))
         } else if self.inline {
             Some(tr("composer.schedule.blocked_reply"))

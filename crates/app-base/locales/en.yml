@@ -1768,6 +1768,7 @@ composer:
     blocked_new_chat: "Not available in a new chat yet"
     blocked_notes: "Not available in your notes"
     blocked_read_only: "Read-only mode"
+    blocked_uploading: "Wait until the file is uploaded."
     blocked_replies: "Can't schedule replies yet"
     blocked_reply: "Open the conversation to schedule a reply"
     confirm: "Schedule"
@@ -2122,6 +2123,7 @@ state:
     today_time: "Today %{time}"
   outbox:
     unreadable: "The saved message could not be read"
+    upload_interrupted: "Teams was closed before the file was uploaded. Attach it again."
   org:
     not_saved: "%{file} not saved"
   share:
