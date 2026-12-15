@@ -14,6 +14,7 @@ use chatsvc::personal::{
 };
 use chrono::Utc;
 use futures_util::{Stream, StreamExt as _};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use session::{Session, SessionConfig, Transport};
 use store::{MemberRecord, Store, UNKNOWN_USER_NAME};
@@ -44,6 +45,16 @@ const META_TENANT_ID: &str = "me_tenant_id";
 /// Chats whose newest messages still have to be read. Kept over a restart: the chat row already
 /// names the new message, so nothing else would tell that reading it failed.
 const META_TO_READ: &str = "personal.chats_to_read";
+/// The rosters of the last run. Reading them all takes many seconds with a hundred chats.
+const META_ROSTERS: &str = "personal.rosters";
+/// What a chat row takes from the thread when the chat list leaves it out.
+const THREAD_PROPERTIES: [&str; 5] = [
+    "topic",
+    "picture",
+    "createdat",
+    "productThreadType",
+    "threadType",
+];
 /// How often chats are read again although their newest message is the same. Catches an edit or a
 /// reaction the socket lost, in the chats where the store cannot tell.
 const REREAD_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -98,6 +109,10 @@ fn last_message_of(chat: &store::ChatRecord) -> LastMessage {
     )
 }
 
+/// Per chat the [`roster_version`] its members were read at, the members, and the thread
+/// properties [`THREAD_PROPERTIES`].
+type Rosters = HashMap<String, (String, Vec<NativeMember>, Option<Value>)>;
+
 #[derive(Default)]
 struct SyncCache {
     /// The newest message each chat had when its messages were read. The store words some
@@ -105,7 +120,7 @@ struct SyncCache {
     /// would read those chats again on every pass.
     read_up_to: HashMap<String, LastMessage>,
     read_up_to_since: Option<Instant>,
-    rosters: HashMap<String, (String, Vec<NativeMember>, Option<Value>)>,
+    rosters: Rosters,
     full_conversations_synced: bool,
     account_read_at: Option<Instant>,
     /// Names from profiles, for people who wrote nothing the cache holds.
@@ -154,7 +169,10 @@ pub async fn supervise_personal(
     // Dropping the sender would take the account offline.
     let _online =
         activity.map(|activity| presence_link::start_personal(&session, activity, &unregister));
-    let mut cache = SyncCache::default();
+    let mut cache = SyncCache {
+        rosters: saved_rosters(&store),
+        ..Default::default()
+    };
     let lanes = lanes(&session);
     let connected_at = Instant::now();
     let mut first_pass = true;
@@ -467,11 +485,77 @@ fn refused(error: &chatsvc::Error) -> bool {
     )
 }
 
+/// Changes when the members, the name or the picture of a chat do. Empty when the list does not
+/// tell.
 fn roster_version(conversation: &Value) -> String {
-    conversation
-        .pointer("/threadProperties/rosterVersion")
-        .map(Value::to_string)
-        .unwrap_or_default()
+    let thread = &conversation["threadProperties"];
+    match thread.get("rosterVersion") {
+        Some(version) => json!([version, thread["topic"], thread["picture"]]).to_string(),
+        None => String::new(),
+    }
+}
+
+fn used_properties(properties: &Value) -> Value {
+    THREAD_PROPERTIES
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), properties.get(key)?.clone())))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// A roster with the exact account of each member. Calls and presence need it, and the app learns
+/// it only from the roster itself.
+#[derive(Serialize, Deserialize)]
+struct SavedRoster {
+    version: String,
+    members: Vec<NativeMember>,
+    accounts: Vec<String>,
+    properties: Value,
+}
+
+fn saved_rosters(store: &Store) -> Rosters {
+    let saved: HashMap<String, SavedRoster> = store
+        .meta(META_ROSTERS)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    saved
+        .into_iter()
+        .map(|(chat_id, roster)| {
+            for account in &roster.accounts {
+                chatsvc::personal::remember_mri(account);
+            }
+            let properties = Some(roster.properties);
+            (chat_id, (roster.version, roster.members, properties))
+        })
+        .collect()
+}
+
+/// Leaves out chats the server refused: the next run asks for them again.
+fn save_rosters(store: &Store, rosters: &Rosters) {
+    let read: HashMap<&String, SavedRoster> = rosters
+        .iter()
+        .filter(|(_, (version, ..))| !version.is_empty())
+        .filter_map(|(chat_id, (version, members, properties))| {
+            let accounts = members
+                .iter()
+                .map(|member| chatsvc::personal::mri_for_user_id(&member.user_id))
+                .collect();
+            Some((
+                chat_id,
+                SavedRoster {
+                    version: version.clone(),
+                    members: members.clone(),
+                    accounts,
+                    properties: properties.clone()?,
+                },
+            ))
+        })
+        .collect();
+    if let Ok(text) = serde_json::to_string(&read) {
+        let _ = store.set_meta(META_ROSTERS, &text);
+    }
 }
 
 /// Turns consumer `chatsvc/consumer/v1/users/ME/conversations` rows into store rows, fetching
@@ -485,7 +569,7 @@ async fn map_chatsvc_conversations(
     stored: &StoredChats,
     name_hints: &HashMap<String, String>,
     csa_ids_with_members: &HashSet<String>,
-    rosters: &mut HashMap<String, (String, Vec<NativeMember>, Option<Value>)>,
+    rosters: &mut Rosters,
 ) -> Vec<store::ChatRecord> {
     let unknown_rosters = conversations
         .iter()
@@ -512,6 +596,7 @@ async fn map_chatsvc_conversations(
         })
         .collect()
         .await;
+    let rosters_read = !threads.is_empty();
     let mut records = Vec::new();
     for conversation in conversations {
         let Some(chat_id) = conversation.get("id").and_then(Value::as_str) else {
@@ -545,7 +630,7 @@ async fn map_chatsvc_conversations(
                 match thread {
                     Ok(thread) => {
                         let parsed = personal_thread_members(&thread);
-                        let props = thread.get("properties").cloned();
+                        let props = thread.get("properties").map(used_properties);
                         rosters
                             .insert(chat_id.to_owned(), (version, parsed.clone(), props.clone()));
                         (parsed, props)
@@ -608,6 +693,9 @@ async fn map_chatsvc_conversations(
             records.push(record);
         }
     }
+    if rosters_read {
+        save_rosters(store, rosters);
+    }
     records
 }
 
@@ -632,13 +720,7 @@ fn chat_record_from_conversation(
         props.as_object_mut(),
         thread_properties.and_then(Value::as_object),
     ) {
-        for key in [
-            "topic",
-            "picture",
-            "createdat",
-            "productThreadType",
-            "threadType",
-        ] {
+        for key in THREAD_PROPERTIES {
             if !target.contains_key(key)
                 && let Some(value) = extra.get(key)
             {
@@ -1329,6 +1411,70 @@ mod tests {
         assert_eq!(most.load(Ordering::SeqCst), LANES);
         assert_eq!(*started.lock().unwrap(), ids);
         assert_eq!(done.len(), ids.len());
+    }
+
+    #[test]
+    fn read_rosters_survive_a_restart_and_refused_ones_are_asked_again() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(saved_rosters(&store).is_empty());
+        chatsvc::personal::remember_mri("8:old.skype.ana");
+        let member = NativeMember {
+            user_id: "old.skype.ana".into(),
+            owner: true,
+            name: Some("Ana".into()),
+        };
+        let thread = json!({"topic": "Trip", "creator": "8:live:ana"});
+        let read = (
+            "1".to_owned(),
+            vec![member.clone()],
+            Some(used_properties(&thread)),
+        );
+        let rosters = Rosters::from([
+            ("19:read".into(), read.clone()),
+            (
+                "19:refused".into(),
+                ("1".into(), vec![member.clone()], None),
+            ),
+            (
+                "19:unversioned".into(),
+                (String::new(), vec![member], Some(json!({}))),
+            ),
+        ]);
+        save_rosters(&store, &rosters);
+        let text = store.meta(META_ROSTERS).unwrap().unwrap();
+        assert!(text.contains(r#""accounts":["8:old.skype.ana"]"#), "{text}");
+        // A new run knows the account from the saved roster alone.
+        let other = text.replace("old.skype.ana", "old.skype.bo");
+        store.set_meta(META_ROSTERS, &other).unwrap();
+        saved_rosters(&store);
+        assert_eq!(
+            chatsvc::personal::mri_for_user_id("old.skype.bo"),
+            "8:old.skype.bo"
+        );
+        store.set_meta(META_ROSTERS, &text).unwrap();
+        let saved = saved_rosters(&store);
+        assert_eq!(saved, Rosters::from([("19:read".into(), read)]));
+        assert_eq!(saved["19:read"].2, Some(json!({"topic": "Trip"})));
+        store.set_meta(META_ROSTERS, "not json").unwrap();
+        assert!(saved_rosters(&store).is_empty());
+    }
+
+    #[test]
+    fn a_roster_is_read_again_when_members_name_or_picture_change() {
+        let chat = |roster: u64, topic: &str, picture: Option<&str>| json!({"threadProperties": {"rosterVersion": roster, "topic": topic, "picture": picture, "lastSequenceId": roster * 7}});
+        let version = roster_version(&chat(1, "Trip", Some("URL@a")));
+        assert_eq!(version, roster_version(&chat(1, "Trip", Some("URL@a"))));
+        for changed in [
+            chat(2, "Trip", Some("URL@a")),
+            chat(1, "Trips", Some("URL@a")),
+            chat(1, "Trip", None),
+        ] {
+            assert_ne!(version, roster_version(&changed));
+        }
+        assert_eq!(
+            roster_version(&json!({"threadProperties": {"topic": "x"}})),
+            ""
+        );
     }
 
     #[test]
