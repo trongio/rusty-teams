@@ -13,6 +13,7 @@ use chatsvc::personal::{
     fetch_thread, fetch_updates, sync_token_from_updates,
 };
 use chrono::Utc;
+use futures_util::{Stream, StreamExt as _};
 use serde_json::{Value, json};
 use session::{Session, SessionConfig, Transport};
 use store::{MemberRecord, Store, UNKNOWN_USER_NAME};
@@ -42,8 +43,48 @@ const META_DISPLAY_NAME: &str = "me_display_name";
 const META_TENANT_ID: &str = "me_tenant_id";
 const META_CSA_SYNC_TOKEN: &str = "personal.csa_sync_token.v2";
 
+/// How many requests a pass has open at a time. Each lane is its own connection to the page, so
+/// the pass neither waits for calls, presence and sends nor holds them up.
+const LANES: usize = 4;
+
+type Lanes = [PersonalCookieTransport; LANES];
+
+fn lanes(session: &Session) -> Lanes {
+    std::array::from_fn(|_| PersonalCookieTransport::new(&session.with_independent_page_queue()))
+}
+
+/// Runs `fetch` for every chat, [`LANES`] at a time, started in the order of `chat_ids`.
+fn on_lanes<'a, L: Sync, T, F>(
+    lanes: &'a [L; LANES],
+    chat_ids: Vec<String>,
+    fetch: impl Fn(&'a L, String) -> F + 'a,
+) -> impl Stream<Item = T> + 'a
+where
+    F: Future<Output = T> + 'a,
+    T: 'a,
+{
+    futures_util::stream::iter(chat_ids.into_iter().enumerate())
+        .map(move |(index, chat_id)| fetch(&lanes[index % LANES], chat_id))
+        .buffer_unordered(LANES)
+}
+
+/// What the server last said about a chat's newest message.
+type LastMessage = (Option<i64>, Option<String>, bool);
+
+fn last_message_of(chat: &store::ChatRecord) -> LastMessage {
+    (
+        chat.last_message_at.map(|at| at.timestamp_millis()),
+        chat.last_message_preview.clone(),
+        chat.last_message_deleted,
+    )
+}
+
 #[derive(Default)]
 struct SyncCache {
+    /// The newest message each chat had when its messages were read. The store words some
+    /// previews its own way and some chats have no messages, so comparing with the store alone
+    /// would read those chats again on every pass.
+    read_up_to: HashMap<String, LastMessage>,
     rosters: HashMap<String, (String, Vec<NativeMember>, Option<Value>)>,
     full_conversations_synced: bool,
     account_read_at: Option<Instant>,
@@ -94,6 +135,9 @@ pub async fn supervise_personal(
     let _online =
         activity.map(|activity| presence_link::start_personal(&session, activity, &unregister));
     let mut cache = SyncCache::default();
+    let lanes = lanes(&session);
+    let connected_at = Instant::now();
+    let mut first_pass = true;
     loop {
         if cache
             .account_read_at
@@ -102,8 +146,14 @@ pub async fn supervise_personal(
             cache.account_read_at = Some(Instant::now());
             tokio::spawn(read_account(session.clone(), store.clone(), events.clone()));
         }
-        match sync_once(&session, &store, &events, &mut cache).await {
+        match sync_once(&session, &lanes, &store, &events, &mut cache).await {
             Ok(()) => {
+                if std::mem::take(&mut first_pass) {
+                    crate::diagnostics::record(format!(
+                        "personal sync: first pass done {} ms after the page answered",
+                        connected_at.elapsed().as_millis()
+                    ));
+                }
                 let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
                 let _ = events.send(BackendEvent::Synced(Utc::now()));
             }
@@ -190,22 +240,31 @@ fn fill_known_names(store: &Store, hints: &mut HashMap<String, String>) {
 
 async fn sync_once(
     session: &Session,
+    lanes: &Lanes,
     store: &Store,
     events: &EventSender,
     cache: &mut SyncCache,
 ) -> chatsvc::Result<()> {
-    let transport = PersonalCookieTransport::new(session);
-    let token = store.meta(META_CSA_SYNC_TOKEN).ok().flatten();
-    let csa_result = match fetch_updates(&transport, token.as_deref()).await {
-        Ok(updates) => Ok(updates),
-        Err(error) if token.is_some() => {
-            // A stale token must not wedge the feed; fall back to the initial sync once.
-            log::warn!("personal CSA sync token was rejected: {error}");
-            let _ = store.set_meta(META_CSA_SYNC_TOKEN, "0");
-            fetch_updates(&transport, None).await
-        }
-        Err(error) => Err(error),
+    let max_pages = if cache.full_conversations_synced {
+        1
+    } else {
+        MAX_CONVERSATION_PAGES
     };
+    let token = store.meta(META_CSA_SYNC_TOKEN).ok().flatten();
+    let csa = async {
+        match fetch_updates(&lanes[0], token.as_deref()).await {
+            Ok(updates) => Ok(updates),
+            Err(error) if token.is_some() => {
+                // A stale token must not wedge the feed; fall back to the initial sync once.
+                log::warn!("personal CSA sync token was rejected: {error}");
+                let _ = store.set_meta(META_CSA_SYNC_TOKEN, "0");
+                fetch_updates(&lanes[0], None).await
+            }
+            Err(error) => Err(error),
+        }
+    };
+    let (csa_result, conversations_result) =
+        tokio::join!(csa, fetch_all_conversations(&lanes[1], max_pages));
     let mut name_hints = HashMap::new();
     let updates = match csa_result {
         Ok(updates) => {
@@ -218,12 +277,6 @@ async fn sync_once(
         Err(error) => Err(error),
     };
 
-    let max_pages = if cache.full_conversations_synced {
-        1
-    } else {
-        MAX_CONVERSATION_PAGES
-    };
-    let conversations_result = fetch_all_conversations(&transport, max_pages).await;
     let conversations = match (updates, conversations_result) {
         (Ok(updates), Ok(conversations)) => {
             cache.full_conversations_synced = true;
@@ -271,7 +324,7 @@ async fn sync_once(
         .map(|chat| chat.id.clone())
         .collect();
     let chatsvc_chats = map_chatsvc_conversations(
-        &transport,
+        lanes,
         store,
         &conversations,
         &my_user_id,
@@ -285,7 +338,10 @@ async fn sync_once(
     let chats = merge_chats(csa_chats, chatsvc_chats);
     let refresh: HashSet<_> = chats
         .iter()
-        .filter(|chat| chat_needs_messages(stored.get(store, &chat.id).as_ref(), store, chat))
+        .filter(|chat| {
+            cache.read_up_to.get(&chat.id) != Some(&last_message_of(chat))
+                && chat_needs_messages(stored.get(store, &chat.id).as_ref(), store, chat)
+        })
         .map(|chat| chat.id.clone())
         .collect();
 
@@ -299,7 +355,14 @@ async fn sync_once(
         let _ = events.send(BackendEvent::Core(CoreEvent::SidebarChanged));
     }
 
-    let fetched = fetch_changed_messages(&transport, store, events, &chats, &refresh).await;
+    let read = fetch_changed_messages(lanes, store, events, &chats, &refresh).await;
+    let fetched = read.len();
+    cache.read_up_to.extend(
+        chats
+            .iter()
+            .filter(|chat| read.contains(&chat.id))
+            .map(|chat| (chat.id.clone(), last_message_of(chat))),
+    );
     look_up_names(session, store, cache);
     // Names only arrive with messages, so a pass that fetched nothing has nothing to retitle.
     if fetched > 0 && enrich_titles_from_messages(store, &my_user_id) {
@@ -362,8 +425,15 @@ fn map_csa_chats(
 /// Turns consumer `chatsvc/consumer/v1/users/ME/conversations` rows into store rows, fetching
 /// `threads/{id}` rosters when a `19:…` thread is new or its `rosterVersion` changed.
 #[allow(clippy::too_many_arguments)]
+fn roster_version(conversation: &Value) -> String {
+    conversation
+        .pointer("/threadProperties/rosterVersion")
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
 async fn map_chatsvc_conversations(
-    transport: &PersonalCookieTransport,
+    lanes: &Lanes,
     store: &Store,
     conversations: &[Value],
     my_user_id: &str,
@@ -372,6 +442,31 @@ async fn map_chatsvc_conversations(
     csa_ids_with_members: &HashSet<String>,
     rosters: &mut HashMap<String, (String, Vec<NativeMember>, Option<Value>)>,
 ) -> Vec<store::ChatRecord> {
+    let unknown_rosters = conversations
+        .iter()
+        .filter(|conversation| personal_chat_type(conversation, None).is_some())
+        .filter_map(|conversation| {
+            let chat_id = conversation.get("id").and_then(Value::as_str)?;
+            let version = roster_version(conversation);
+            let known = !chat_id.starts_with("19:")
+                || csa_ids_with_members.contains(chat_id)
+                || rosters
+                    .get(chat_id)
+                    .is_some_and(|(known_version, ..)| *known_version == version)
+                || version.is_empty()
+                    && stored
+                        .get(store, chat_id)
+                        .is_some_and(|existing| !existing.members.is_empty());
+            (!known).then(|| chat_id.to_owned())
+        })
+        .collect();
+    let mut threads: HashMap<String, chatsvc::Result<Value>> =
+        on_lanes(lanes, unknown_rosters, async |lane, chat_id: String| {
+            let thread = fetch_thread(lane, &chat_id).await;
+            (chat_id, thread)
+        })
+        .collect()
+        .await;
     let mut records = Vec::new();
     for conversation in conversations {
         let Some(chat_id) = conversation.get("id").and_then(Value::as_str) else {
@@ -384,10 +479,7 @@ async fn map_chatsvc_conversations(
         let (members, thread_properties) = if chat_id.starts_with("19:")
             && !csa_ids_with_members.contains(chat_id)
         {
-            let version = conversation
-                .pointer("/threadProperties/rosterVersion")
-                .map(Value::to_string)
-                .unwrap_or_default();
+            let version = roster_version(conversation);
             if let Some((known_version, cached_members, cached_props)) = rosters.get(chat_id)
                 && *known_version == version
             {
@@ -401,7 +493,11 @@ async fn map_chatsvc_conversations(
                 rosters.insert(chat_id.to_owned(), (version, reused.clone(), None));
                 (reused, None)
             } else {
-                match fetch_thread(transport, chat_id).await {
+                let thread = match threads.remove(chat_id) {
+                    Some(thread) => thread,
+                    None => fetch_thread(&lanes[0], chat_id).await,
+                };
+                match thread {
                     Ok(thread) => {
                         let parsed = personal_thread_members(&thread);
                         let props = thread.get("properties").cloned();
@@ -793,39 +889,50 @@ fn merge_chats(
 
 /// Fetches and stores messages for the chats named by `refresh`. Returns how many chats got
 /// a successful GET, which is the only pass that can bring new display names.
+/// Returns the chats whose messages were read.
 async fn fetch_changed_messages(
-    transport: &PersonalCookieTransport,
+    lanes: &Lanes,
     store: &Store,
     events: &EventSender,
     chats: &[store::ChatRecord],
     refresh: &HashSet<String>,
-) -> usize {
-    let mut fetched = 0;
-    for chat in chats.iter().filter(|chat| refresh.contains(&chat.id)) {
-        let natives = match fetch_messages(transport, &chat.id).await {
+) -> HashSet<String> {
+    let mut read = HashSet::new();
+    let mut wanted: Vec<_> = chats
+        .iter()
+        .filter(|chat| refresh.contains(&chat.id))
+        .collect();
+    wanted.sort_by_key(|chat| std::cmp::Reverse(chat.last_message_at));
+    let wanted = wanted.into_iter().map(|chat| chat.id.clone()).collect();
+    let mut answers = std::pin::pin!(on_lanes(lanes, wanted, async |lane, chat_id: String| {
+        let messages = fetch_messages(lane, &chat_id).await;
+        (chat_id, messages)
+    }));
+    while let Some((chat_id, answer)) = answers.next().await {
+        let natives = match answer {
             Ok(messages) => messages,
             Err(error) => {
-                log::warn!("personal messages for {}: {error}", chat.id);
+                log::warn!("personal messages for {chat_id}: {error}");
                 continue;
             }
         };
-        fetched += 1;
         let records: Vec<_> = natives
             .iter()
             .filter_map(|native| {
-                let graph = graph_message(&chat.id, native)?;
-                message_record(&chat.id, &graph)
+                let graph = graph_message(&chat_id, native)?;
+                message_record(&chat_id, &graph)
             })
             .collect();
         if !records.is_empty() {
-            let _ = teams_core::note_personal_gap(store, &chat.id, &records);
+            let _ = teams_core::note_personal_gap(store, &chat_id, &records);
             let _ = store.upsert_messages(&records);
             let _ = events.send(BackendEvent::Core(CoreEvent::MessagesChanged {
-                conversation_id: chat.id.clone(),
+                conversation_id: chat_id.clone(),
             }));
         }
+        read.insert(chat_id);
     }
-    fetched
+    read
 }
 
 /// Keeps the delta token returned by CSA so the next pass asks only for changes.
@@ -1141,6 +1248,54 @@ mod tests {
             chatsvc::personal::mri_for_user_id("listed.skype.name"),
             "8:listed.skype.name"
         );
+    }
+
+    #[tokio::test]
+    async fn lanes_run_side_by_side_in_order_and_never_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (open, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let started = Mutex::new(Vec::new());
+        let ids: Vec<String> = (0..10).map(|id| id.to_string()).collect();
+        let (open, most, started) = (&open, &most, &started);
+        let done: HashSet<String> =
+            on_lanes(&[(); LANES], ids.clone(), async move |_, id: String| {
+                started.lock().unwrap().push(id.clone());
+                most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                open.fetch_sub(1, Ordering::SeqCst);
+                id
+            })
+            .collect()
+            .await;
+        assert_eq!(most.load(Ordering::SeqCst), LANES);
+        assert_eq!(*started.lock().unwrap(), ids);
+        assert_eq!(done.len(), ids.len());
+    }
+
+    #[test]
+    fn a_chat_counts_as_read_until_its_newest_message_changes() {
+        let chat = ChatRecord {
+            id: "19:a".into(),
+            last_message_preview: Some("hi".into()),
+            ..Default::default()
+        };
+        let read = last_message_of(&chat);
+        assert_eq!(read, last_message_of(&chat.clone()));
+        let edited = ChatRecord {
+            last_message_preview: Some("hi!".into()),
+            ..chat.clone()
+        };
+        let newer = ChatRecord {
+            last_message_at: Some(Utc::now()),
+            ..chat.clone()
+        };
+        let deleted = ChatRecord {
+            last_message_deleted: true,
+            ..chat
+        };
+        for other in [edited, newer, deleted] {
+            assert_ne!(read, last_message_of(&other));
+        }
     }
 
     #[test]

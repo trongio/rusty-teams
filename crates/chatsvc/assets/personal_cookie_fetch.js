@@ -83,11 +83,23 @@ try {
     return { error: { status: 0, body: failure } };
   };
 
-  const acquireSkype = async (forceRefresh) => {
-    const now = Date.now();
-    if (!forceRefresh && cache.token && cache.expires && cache.expires > now + 60000) {
+  // Requests run side by side; those without a token wait for the one that is fetching it.
+  const acquireSkype = (forceRefresh) => {
+    if (!forceRefresh && cache.token && cache.expires && cache.expires > Date.now() + 60000) {
       return { token: cache.token, fresh: false };
     }
+    if (!cache.acquiring) {
+      const acquiring = fetchSkype();
+      cache.acquiring = acquiring;
+      acquiring.finally(() => {
+        if (cache.acquiring === acquiring) cache.acquiring = null;
+      });
+    }
+    return cache.acquiring;
+  };
+
+  const fetchSkype = async () => {
+    const now = Date.now();
     const bearer = findBearer(/auth\.fl\.teams\.microsoft\.com/i, now);
     if (!bearer) {
       return { error: { status: 0, body: "no auth.fl.teams access token on the personal page" } };
@@ -104,6 +116,7 @@ try {
           "x-ms-client-version": "27/24010100000",
         },
         body: "{}",
+        signal: AbortSignal.timeout(20000),
       });
     } catch (error) {
       return { error: { status: 0, body: "authz_unreachable: " + String(error) } };
