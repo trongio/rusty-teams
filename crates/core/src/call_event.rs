@@ -10,7 +10,10 @@ const UNRESOLVED_NAME_PREFIX: &str = "orgid:";
 const RECORDING_SUFFIX: &str = "-Meeting Recording";
 const GRAPH_SHARES: &str = "https://graph.microsoft.com/v1.0/shares/";
 const THUMBNAIL_PATH: &str = "/driveItem/thumbnails/0/large/content";
+const CONTENT_PATH: &str = "/driveItem/content";
 const SHAREPOINT_HOST: &str = ".sharepoint.com";
+const PERSONAL_SHARE_HOSTS: [&str; 2] = ["1drv.ms", "onedrive.live.com"];
+const PERSONAL_ONEDRIVE_HOST: &str = "my.microsoftpersonalcontent.com";
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3600;
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -77,12 +80,39 @@ impl Recording {
 }
 
 pub fn sharepoint_thumbnail_url(url: &str) -> Option<String> {
+    shared_thumbnail_url(url, |host| host.ends_with(SHAREPOINT_HOST))
+}
+
+/// The same thumbnail for a file in a personal OneDrive, where Teams Free keeps chat files.
+pub fn personal_thumbnail_url(url: &str) -> Option<String> {
+    shared_thumbnail_url(url, |host| host == PERSONAL_ONEDRIVE_HOST)
+}
+
+/// The thumbnail looked up through the file's sharing link, which also works for a file the
+/// account has not opened before.
+pub fn share_link_thumbnail_url(url: &str) -> Option<String> {
+    shared_thumbnail_url(url, |host| PERSONAL_SHARE_HOSTS.contains(&host))
+}
+
+/// The original bytes of a shared personal file; the app resolves it to a download link.
+pub fn personal_content_url(url: &str) -> Option<String> {
+    share_link_thumbnail_url(url)
+        .or_else(|| personal_thumbnail_url(url))?
+        .strip_suffix(THUMBNAIL_PATH)
+        .map(|item| format!("{item}{CONTENT_PATH}"))
+}
+
+pub fn is_personal_share_link(url: &str) -> bool {
+    share_link_thumbnail_url(url).is_some()
+}
+
+pub fn is_personal_file(url: &str) -> bool {
+    personal_thumbnail_url(url).is_some()
+}
+
+fn shared_thumbnail_url(url: &str, trusted: impl Fn(&str) -> bool) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
-    (parsed.scheme() == "https"
-        && parsed
-            .host_str()
-            .is_some_and(|host| host.ends_with(SHAREPOINT_HOST)))
-    .then(|| {
+    (parsed.scheme() == "https" && parsed.host_str().is_some_and(trusted)).then(|| {
         format!(
             "{GRAPH_SHARES}{}{THUMBNAIL_PATH}",
             chatsvc::transcripts::share_id(url)

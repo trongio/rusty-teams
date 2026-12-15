@@ -332,13 +332,17 @@ impl RenderEnv {
                 });
             })
         });
+        let click_downloads = self.app.read(cx).personal_session.is_some();
         let files = (is_real && !message.deleted && !message.files.is_empty())
             .then(|| view.upgrade())
             .flatten()
             .map(|entity| {
-                entity
-                    .read(cx)
-                    .file_actions(&message.key, &message.files, view.clone())
+                entity.read(cx).file_actions(
+                    &message.key,
+                    &message.files,
+                    view.clone(),
+                    click_downloads,
+                )
             });
         let open_image = (is_real
             && !message.deleted
@@ -351,7 +355,9 @@ impl RenderEnv {
                     open_view
                         .update(cx, |this, cx| match image.video_url() {
                             Some(clip) => this.play_clip(&open_key, image, clip, cx),
-                            None => this.open_image_viewer(&open_key, &image.url, cx),
+                            None => {
+                                this.open_image_viewer(&open_key, &image.url, cx);
+                            }
                         })
                         .ok();
                 }),

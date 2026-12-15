@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use app_base::format::Zone;
 use chrono::NaiveDate;
-use teams_core::ImageRef;
+use teams_core::{FileCard, ImageRef};
 
 use crate::format;
 use crate::rows::{MessageRow, Row};
@@ -11,6 +11,8 @@ use crate::rows::{MessageRow, Row};
 pub struct GalleryItem {
     pub message_key: String,
     pub image: ImageRef,
+    /// The picture at full resolution, when it is not a view of `image` itself.
+    pub original: Option<ImageRef>,
     pub sender_id: Option<String>,
     pub author: String,
     pub time: String,
@@ -80,10 +82,13 @@ pub fn collect_gallery(
             let pictures = message
                 .images
                 .iter()
-                .filter(|image| image.video_url().is_none());
-            pictures.map(move |image| GalleryItem {
+                .filter(|image| image.video_url().is_none())
+                .map(|image| (image.clone(), None))
+                .chain(message.files.iter().filter_map(FileCard::viewer_image));
+            pictures.map(move |(image, original)| GalleryItem {
                 message_key: message.key.clone(),
-                image: image.clone(),
+                image,
+                original,
                 sender_id: message.sender_id.clone(),
                 author: message.author.clone(),
                 time: time.clone(),

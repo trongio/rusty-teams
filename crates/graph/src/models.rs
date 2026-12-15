@@ -118,6 +118,10 @@ pub struct Attachment {
     pub name: Option<String>,
     pub content: Option<String>,
     pub teams_app_id: Option<String>,
+    /// Set from chat service messages only, Graph has no such field: the preview image of a shared file.
+    pub preview_url: Option<String>,
+    /// Set from chat service messages only: the sharing link of a personal OneDrive file.
+    pub share_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

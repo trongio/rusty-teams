@@ -3703,6 +3703,8 @@ mod frames {
             content_type: None,
             size: Some(5 * 1024 * 1024),
             open_url: "https://example.invalid/file.exe".to_owned(),
+            preview_url: None,
+            share_url: None,
         };
         visual.update(|window, cx| {
             open_text_viewer(

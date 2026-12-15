@@ -42,6 +42,12 @@ pub struct AttachmentInfo {
     pub unavailable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teams_app_id: Option<String>,
+    /// The preview image Teams stored next to a shared file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    /// The sharing link of a personal OneDrive file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,16 +488,73 @@ pub struct FileCard {
     pub content_type: Option<String>,
     pub size: Option<u64>,
     pub open_url: String,
+    pub preview_url: Option<String>,
+    pub share_url: Option<String>,
 }
 
+/// True when a cached message has a personal OneDrive file without its sharing link, as messages
+/// cached before the link was kept do.
+pub fn misses_share_link(record: &MessageRecord) -> bool {
+    files(record)
+        .iter()
+        .any(|file| file.share_url.is_none() && file.is_personal())
+}
+
+/// Picture formats the image viewer decodes; others stay at their preview there.
+const VIEWER_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
 impl FileCard {
-    pub fn preview(&self) -> Option<ImageRef> {
-        if !(matches!(self.kind, FileKind::Image | FileKind::Video) || self.kind.is_document()) {
+    /// A picture in a personal OneDrive as the image viewer shows it: the preview first, then the
+    /// original. `None` for every other file.
+    pub fn viewer_image(&self) -> Option<(ImageRef, Option<ImageRef>)> {
+        if self.kind != FileKind::Image || !self.is_personal() {
             return None;
         }
+        let preview = self.preview()?;
+        let decodable = self.name.rsplit_once('.').is_some_and(|(_, extension)| {
+            VIEWER_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+        });
+        let original = decodable
+            .then(|| {
+                crate::call_event::personal_content_url(
+                    self.share_url.as_deref().unwrap_or(&self.open_url),
+                )
+            })
+            .flatten()
+            .map(|url| ImageRef {
+                id: format!("{}:full", preview.id),
+                url,
+                ..preview.clone()
+            });
+        Some((preview, original))
+    }
+
+    pub fn is_personal(&self) -> bool {
+        self.share_url.is_some() || crate::call_event::is_personal_file(&self.open_url)
+    }
+
+    pub fn preview(&self) -> Option<ImageRef> {
+        let work_kind =
+            matches!(self.kind, FileKind::Image | FileKind::Video) || self.kind.is_document();
+        // OneDrive also draws text, web and code files; an archive never has a thumbnail.
+        let personal_kind = !matches!(self.kind, FileKind::Archive | FileKind::Loop);
+        let url = work_kind
+            .then(|| crate::call_event::sharepoint_thumbnail_url(&self.open_url))
+            .flatten()
+            .or_else(|| self.preview_url.clone())
+            .or_else(|| {
+                personal_kind
+                    .then(|| {
+                        self.share_url
+                            .as_deref()
+                            .and_then(crate::call_event::share_link_thumbnail_url)
+                            .or_else(|| crate::call_event::personal_thumbnail_url(&self.open_url))
+                    })
+                    .flatten()
+            })?;
         Some(ImageRef {
             id: format!("file-preview-{}", self.open_url),
-            url: crate::call_event::sharepoint_thumbnail_url(&self.open_url)?,
+            url,
             width: None,
             height: None,
             alt: Some(self.name.clone()),
@@ -510,6 +573,8 @@ pub fn files(record: &MessageRecord) -> Vec<FileCard> {
             content_type: attachment.content_type.clone(),
             size: attachment.size,
             open_url: attachment.url.clone().unwrap_or_default(),
+            preview_url: attachment.preview_url.clone(),
+            share_url: attachment.share_url.clone(),
         })
         .chain(all.iter().filter_map(|attachment| {
             Some(FileCard {
@@ -521,6 +586,8 @@ pub fn files(record: &MessageRecord) -> Vec<FileCard> {
                     .unwrap_or_else(|| LOOP_CARD_NAME.to_owned()),
                 content_type: attachment.content_type.clone(),
                 size: None,
+                preview_url: None,
+                share_url: None,
             })
         }))
         .collect()
@@ -1335,6 +1402,8 @@ mod tests {
             content_type: Some("reference".to_owned()),
             size: None,
             open_url: url.to_owned(),
+            preview_url: None,
+            share_url: None,
         };
         let sharepoint = "https://contoso.sharepoint.com/personal/a/Documents/clip.mp4";
         let preview = card("clip.mp4", sharepoint).preview().unwrap();
@@ -1356,6 +1425,33 @@ mod tests {
             card("clip.mov", "https://example.com/clip.mov").preview(),
             None
         );
+        let onedrive = "https://my.microsoftpersonalcontent.com/personal/a/Documents/file";
+        for name in ["a.png", "a.mp4", "a.xlsx", "a.pdf", "notes.md", "page.html"] {
+            let preview = card(name, onedrive).preview().expect(name);
+            assert!(
+                preview
+                    .url
+                    .ends_with("/driveItem/thumbnails/0/large/content")
+            );
+        }
+        assert_eq!(card("bundle.zip", onedrive).preview(), None);
+        assert_eq!(card("notes.md", sharepoint).preview(), None);
+        let ams = "https://us-api.asm.skype.com/v1/objects/0-example/views/imgo";
+        let mut carried = card("a.png", onedrive);
+        carried.preview_url = Some(ams.to_owned());
+        assert_eq!(carried.preview().unwrap().url, ams);
+        let mut shared = card("a.pdf", onedrive);
+        assert!(shared.is_personal());
+        let direct = shared.preview().unwrap().url;
+        shared.share_url = Some("https://1drv.ms/b/c/1/2".to_owned());
+        assert_ne!(shared.preview().unwrap().url, direct);
+        assert!(!card("a.pdf", sharepoint).is_personal());
+        let (preview, original) = card("a.PNG", onedrive).viewer_image().unwrap();
+        assert!(preview.url.ends_with("/thumbnails/0/large/content"));
+        assert!(original.unwrap().url.ends_with("/driveItem/content"));
+        assert_eq!(card("a.heic", onedrive).viewer_image().unwrap().1, None);
+        assert_eq!(card("a.pdf", onedrive).viewer_image(), None);
+        assert_eq!(card("a.png", sharepoint).viewer_image(), None);
     }
 
     #[test]
@@ -1372,6 +1468,8 @@ mod tests {
                 content: None,
                 unavailable: false,
                 teams_app_id: None,
+                preview_url: None,
+                share_url: None,
             }
             .file_kind()
         };
@@ -1453,6 +1551,8 @@ mod tests {
             content: Some(
                 r#"{"messageId":"1728","messagePreview":"Hello","messageSender":{"user":{"displayName":"Adele"}}}"#.to_owned(),
             ),
+            preview_url: None,
+            share_url: None,
         };
         let info = crate::mapping::attachment_info(&attachment);
         assert_eq!(

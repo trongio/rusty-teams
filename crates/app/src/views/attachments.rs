@@ -51,6 +51,9 @@ pub struct FileActions {
     pub states: Vec<Option<DownloadState>>,
     pub activate: FileActivate,
     pub preview: FilePreview,
+    /// A click on the card opens a picture in the viewer, downloads any other file, and the arrow opens the browser. Personal accounts
+    /// only: their OneDrive links ask for another sign-in there.
+    pub click_downloads: bool,
 }
 
 pub fn fit_image(size: Option<(u32, u32)>) -> (f32, f32) {
@@ -387,6 +390,34 @@ fn file_view(
         .filter(|_| !card.open_url.is_empty() && card.kind != FileKind::Loop)
         .map(|actions| save_button(state, format!("{id}-save"), index, actions.activate.clone()));
     let preview = file_preview(card, &id, directory);
+    let download = actions
+        .filter(|actions| {
+            actions.click_downloads && !card.open_url.is_empty() && card.kind != FileKind::Loop
+        })
+        .map(|actions| actions.activate.clone());
+    let open_icon = icon(IconName::ExternalLink, 14., theme::text_muted());
+    let open_link = if download.is_some() {
+        let url = card.share_url.clone().unwrap_or_else(|| url.clone());
+        div()
+            .id(SharedString::from(format!("{id}-open")))
+            .size(px(SAVE_BUTTON_SIZE))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(SAVE_BUTTON_RADIUS))
+            .cursor_pointer()
+            .hover(|button| button.bg(theme::row_hover()))
+            .tooltip(|window, cx| Tooltip::new(tr("text_viewer.open_in_browser")).build(window, cx))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                app_base::open_link::open_url(cx, &url)
+            })
+            .child(open_icon)
+            .into_any_element()
+    } else {
+        open_icon.into_any_element()
+    };
     let row = h_flex()
         .w_full()
         .gap(px(12.))
@@ -413,7 +444,7 @@ fn file_view(
                         .child(file_subtitle(card)),
                 ),
         )
-        .child(icon(IconName::ExternalLink, 14., theme::text_muted()))
+        .child(open_link)
         .children(button);
     v_flex()
         .id(ElementId::Name(id.into()))
@@ -444,11 +475,15 @@ fn file_view(
             )
         })
         .on_click(move |_, window, cx| {
-            if !preview_file
+            if preview_file
                 .as_ref()
                 .is_some_and(|preview| preview(index, window, cx))
             {
-                app_base::open_link::open_url(cx, &url)
+                return;
+            }
+            match &download {
+                Some(download) => download(index, cx),
+                None => app_base::open_link::open_url(cx, &url),
             }
         })
         .into_any_element()
@@ -742,6 +777,8 @@ mod tests {
             content_type: None,
             size: Some(2048),
             open_url: String::new(),
+            preview_url: None,
+            share_url: None,
         };
         assert_eq!(file_subtitle(&card), "PDF document \u{b7} 2 KB");
         let unknown = FileCard { size: None, ..card };

@@ -4,7 +4,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use session::{App, Session};
+use session::{ApiResponse, App, Session};
 
 use super::cookie_fetch::PERSONAL_COOKIE_FETCH;
 use super::presence::mri_for_user_id;
@@ -18,6 +18,9 @@ use crate::links::{
 use crate::messages::ensure_success;
 use crate::pins::transport::skype_fetch_answer;
 
+const GRAPH_SHARES: &str = "https://graph.microsoft.com/v1.0/shares/u!";
+const ITEM_PATH: &str = "/driveItem";
+const THUMBNAIL_PATH: &str = "/driveItem/thumbnails/0/large/content";
 const PROFILE_PICTURE_BASE: &str = "https://teams.live.com/api/mt/beta/users/";
 
 /// Resolves an inline or group-picture URL to a canonical, trusted AMS/link-proxy URL that accepts
@@ -104,6 +107,80 @@ pub async fn download_image(session: &Session, url: &str) -> Result<LinkImage> {
     .await
 }
 
+/// True for the Graph thumbnail of one shared file and for nothing else on Graph.
+pub fn is_shared_file_thumbnail(url: &str) -> bool {
+    is_shared(url, THUMBNAIL_PATH)
+}
+
+fn is_shared(url: &str, path: &str) -> bool {
+    url.strip_prefix(GRAPH_SHARES)
+        .and_then(|rest| rest.strip_suffix(path))
+        .is_some_and(|share| {
+            !share.is_empty()
+                && share
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}
+
+/// Downloads the OneDrive thumbnail of a shared file with the page's own Graph Files token.
+pub async fn download_file_thumbnail(session: &Session, url: &str) -> Result<LinkImage> {
+    if !is_shared_file_thumbnail(url) {
+        return Err(Error::UnexpectedAnswer(format!(
+            "not a shared file thumbnail: {url}"
+        )));
+    }
+    fetch_image_view(url, || graph_files_get(session, url, true)).await
+}
+
+/// The Graph `driveItem` of a shared personal OneDrive file, with its short-lived download link.
+pub async fn shared_file_item(session: &Session, link: &str) -> Result<Value> {
+    let share = crate::transcripts::share_id(link);
+    let url = format!("https://graph.microsoft.com/v1.0/shares/{share}{ITEM_PATH}");
+    item_at(session, &url).await
+}
+
+/// Like [`shared_file_item`] for the content URL of a shared file; `None` for any other URL.
+pub fn shared_content_item_url(url: &str) -> Option<String> {
+    let item = url.strip_suffix("/content")?;
+    is_shared(item, ITEM_PATH).then(|| item.to_owned())
+}
+
+pub async fn item_at(session: &Session, item_url: &str) -> Result<Value> {
+    if !is_shared(item_url, ITEM_PATH) {
+        return Err(Error::UnexpectedAnswer("not a shared file".into()));
+    }
+    let answer = graph_files_get(session, item_url, false).await?;
+    ensure_success(&answer)?;
+    Ok(answer.body)
+}
+
+/// Reads with the page's Graph `Files` token. A link this account never opened answers 403; the
+/// second try asks for access for that one request only, which changes nothing on the file.
+async fn graph_files_get(session: &Session, url: &str, binary: bool) -> Result<ApiResponse> {
+    // OneDrive can take seconds to answer; on the shared queue that would hold up sync.
+    let session = session.with_independent_page_queue();
+    let get = async |headers: Value| {
+        let args = json!({
+            "url": url,
+            "method": "GET",
+            "headers": headers,
+            "binary": binary,
+            "authMode": "graph",
+        });
+        session
+            .run_page_script(App::Personal, PERSONAL_COOKIE_FETCH, &args)
+            .await
+            .map(skype_fetch_answer)
+            .map_err(|error| Error::UnexpectedAnswer(error.to_string()))
+    };
+    let answer = get(json!({})).await?;
+    if answer.status != 403 {
+        return Ok(answer);
+    }
+    get(json!({"Prefer": "redeemSharingLinkIfNecessary"})).await
+}
+
 /// Uploads an inline image that the members of `conversation_id` can read. The page script takes
 /// the AMS host from the account's authz answer and keeps the SkypeToken in the page.
 pub async fn upload_image(
@@ -151,6 +228,22 @@ fn uploaded_image(body: &Value) -> Result<AmsImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shared_file_thumbnail_gets_the_graph_token() {
+        let path = "/driveItem/thumbnails/0/large/content";
+        assert!(is_shared_file_thumbnail(&format!(
+            "https://graph.microsoft.com/v1.0/shares/u!aHR0cHM6_-{path}"
+        )));
+        for url in [
+            format!("https://graph.microsoft.com/v1.0/shares/u!{path}"),
+            format!("https://graph.microsoft.com/v1.0/shares/u!a/../../me{path}"),
+            format!("https://graph.microsoft.com.evil.example/v1.0/shares/u!a{path}"),
+            "https://graph.microsoft.com/v1.0/me/drive/root/children".to_owned(),
+        ] {
+            assert!(!is_shared_file_thumbnail(&url), "{url}");
+        }
+    }
 
     #[test]
     fn an_uploaded_image_points_at_the_accounts_own_ams_host() {

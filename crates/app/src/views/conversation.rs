@@ -523,12 +523,32 @@ async fn save_file(
     part.finish().map_err(|error| short_error(&error))
 }
 
+async fn save_personal_file(
+    session: &session::Session,
+    card: &FileCard,
+    target: &Path,
+    events: &tokio::sync::mpsc::UnboundedSender<DownloadEvent>,
+) -> Result<PathBuf, String> {
+    let mut part = PartFile::create_at(target).map_err(|error| short_error(&error))?;
+    state::personal_files::download_personal_file(
+        session,
+        card,
+        |bytes| part.write(bytes),
+        |percent| {
+            let _ = events.send(DownloadEvent::Progress(percent));
+        },
+    )
+    .await?;
+    part.finish().map_err(|error| short_error(&error))
+}
+
 impl ConversationView {
     fn file_actions(
         &self,
         message_key: &str,
         files: &[FileCard],
         view: WeakEntity<Self>,
+        click_downloads: bool,
     ) -> FileActions {
         let conversation_id = self.conversation_id().unwrap_or_default();
         let (key, cards) = (message_key.to_owned(), files.to_vec());
@@ -553,12 +573,22 @@ impl ConversationView {
                 let Some(card) = preview_cards.get(index).cloned() else {
                     return false;
                 };
+                if click_downloads {
+                    return card.viewer_image().is_some_and(|(image, _)| {
+                        preview_view
+                            .update(cx, |this, cx| {
+                                this.open_image_viewer(&preview_key, &image.url, cx)
+                            })
+                            .unwrap_or(false)
+                    });
+                }
                 preview_view
                     .update(cx, |this, cx| {
                         this.preview_file(card, DownloadSource::Share, &preview_key, window, cx)
                     })
                     .unwrap_or(false)
             }),
+            click_downloads,
         }
     }
 
@@ -592,9 +622,10 @@ impl ConversationView {
         true
     }
 
-    fn open_image_viewer(&mut self, message_key: &str, url: &str, cx: &mut Context<Self>) {
+    /// False when the picture is no longer shown.
+    fn open_image_viewer(&mut self, message_key: &str, url: &str, cx: &mut Context<Self>) -> bool {
         let Some(current) = self.current.as_ref() else {
-            return;
+            return false;
         };
         let now = Local::now();
         let items = collect_gallery(
@@ -603,7 +634,7 @@ impl ConversationView {
             app_base::format::Zone::Local,
         );
         let Some(index) = position_of(&items, message_key, url) else {
-            return;
+            return false;
         };
         let request = ViewerRequest {
             conversation_id: current.selection.conversation_id().to_owned(),
@@ -615,6 +646,7 @@ impl ConversationView {
         self.app.update(cx, |state, cx| {
             state.request_image_viewer(window, request, cx)
         });
+        true
     }
 
     fn play_clip(
@@ -788,12 +820,19 @@ impl ConversationView {
             .detach();
             return;
         }
-        let Some(engine) = engine else {
+        let personal = state.personal_session.clone();
+        if engine.is_none() && personal.is_none() {
             self.downloads.finish(&key, Err("not connected".to_owned()));
             return;
-        };
+        }
         drop(runtime::spawn(async move {
-            let outcome = save_file(&engine, &card, &target, &source, &sender).await;
+            let outcome = match (engine, personal) {
+                (Some(engine), _) => save_file(&engine, &card, &target, &source, &sender).await,
+                (None, Some(session)) => {
+                    save_personal_file(&session, &card, &target, &sender).await
+                }
+                (None, None) => Err("not connected".to_owned()),
+            };
             let _ = sender.send(DownloadEvent::Finished(outcome));
         }));
         cx.spawn(async move |this, cx| {

@@ -82,6 +82,8 @@ pub fn pending_row(
                 content_type: None,
                 size: Some(file.size),
                 open_url: file.reference.content_url.clone(),
+                preview_url: None,
+                share_url: None,
             })
             .collect(),
         subject: outgoing.subject.clone(),

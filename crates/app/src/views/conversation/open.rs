@@ -1349,6 +1349,17 @@ impl ConversationView {
         if !connected || state.mode.read_only {
             return;
         }
+        if state.personal_session.is_some()
+            && let Selection::Chat(chat_id) = &selection
+        {
+            let (app, chat_id) = (self.app.clone(), chat_id.clone());
+            cx.defer(move |cx| {
+                app.update(cx, |state, cx| {
+                    state.refresh_personal_share_links(&chat_id, cx)
+                });
+            });
+        }
+        let state = self.app.read(cx);
         let unread = match &selection {
             Selection::Chat(chat_id) => {
                 state

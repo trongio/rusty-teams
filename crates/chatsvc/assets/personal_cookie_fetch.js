@@ -36,6 +36,53 @@ try {
     return bearer;
   };
 
+  // Teams asks for its Graph token once, at load, and it lasts an hour. Later ones come from the
+  // page's own refresh token, as for work accounts; the new token stays in page memory.
+  const acquireGraph = async (forceRefresh) => {
+    const now = Date.now();
+    if (!forceRefresh) {
+      const stored = findBearer(/graph\.microsoft\.com\/Files\./i, now + 60000);
+      if (stored) return { token: stored };
+      if (cache.graph && cache.graphExpires > now + 60000) return { token: cache.graph };
+    }
+    let failure = "no refresh token on the personal page";
+    for (let i = 0; i < localStorage.length; i++) {
+      let entry;
+      try {
+        entry = JSON.parse(localStorage.getItem(localStorage.key(i)));
+      } catch (error) {
+        continue;
+      }
+      if (!entry || entry.credentialType !== "RefreshToken" || !entry.secret || !entry.clientId) {
+        continue;
+      }
+      try {
+        const response = await fetch(
+          "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/oauth2/v2.0/token",
+          {
+            method: "POST",
+            body: new URLSearchParams({
+              client_id: entry.clientId,
+              grant_type: "refresh_token",
+              refresh_token: entry.secret,
+              scope: "https://graph.microsoft.com/Files.ReadWrite openid profile",
+            }),
+          },
+        );
+        const answer = await response.json();
+        if (response.ok && answer.access_token) {
+          cache.graph = answer.access_token;
+          cache.graphExpires = now + Number(answer.expires_in || 0) * 1000;
+          return { token: answer.access_token };
+        }
+        failure = "graph_token_" + (answer.error || response.status);
+      } catch (error) {
+        failure = "graph_token_unreachable: " + String(error);
+      }
+    }
+    return { error: { status: 0, body: failure } };
+  };
+
   const acquireSkype = async (forceRefresh) => {
     const now = Date.now();
     if (!forceRefresh && cache.token && cache.expires && cache.expires > now + 60000) {
@@ -216,6 +263,47 @@ try {
     return { status: stored.status, body: { id, base: ams.origin } };
   };
 
+  const readAnswer = async (response) => {
+    if (args.binary && response.ok) {
+      const blob = await response.blob();
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      return {
+        status: response.status,
+        retryAfter: response.headers.get("Retry-After"),
+        body: { base64, contentType: blob.type || response.headers.get("Content-Type") || "" },
+      };
+    }
+    const text = await response.text();
+    let body = text;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch (error) {}
+    return {
+      status: response.status,
+      retryAfter: response.headers.get("Retry-After"),
+      body,
+    };
+  };
+
+  if (args.authMode === "graph") {
+    const get = (token) =>
+      fetch(args.url, { headers: { ...(args.headers || {}), Authorization: "Bearer " + token } });
+    let graph = await acquireGraph(false);
+    if (graph.error) return graph.error;
+    let response = await get(graph.token);
+    if (response.status === 401) {
+      graph = await acquireGraph(true);
+      if (graph.error) return graph.error;
+      response = await get(graph.token);
+    }
+    return await readAnswer(response);
+  }
+
   // A token cached by an older script has no AMS host next to it.
   let acquired = await acquireSkype(Boolean(args.upload) && !cache.ams);
   if (acquired.error) return acquired.error;
@@ -247,30 +335,7 @@ try {
     if (built.error) return built.error;
     response = await fetch(args.url, built.init);
   }
-  if (args.binary && response.ok) {
-    const blob = await response.blob();
-    const base64 = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(blob);
-    });
-    return {
-      status: response.status,
-      retryAfter: response.headers.get("Retry-After"),
-      body: { base64, contentType: blob.type || response.headers.get("Content-Type") || "" },
-    };
-  }
-  const text = await response.text();
-  let body = text;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch (error) {}
-  return {
-    status: response.status,
-    retryAfter: response.headers.get("Retry-After"),
-    body,
-  };
+  return await readAnswer(response);
 } catch (error) {
   // Let Session::run_page_script retry when the tab document is still settling after navigation.
   if (error && error.name === "SecurityError") throw error;

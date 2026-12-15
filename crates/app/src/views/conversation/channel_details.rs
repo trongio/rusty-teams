@@ -692,6 +692,8 @@ mod tests {
             content_type: None,
             size: None,
             open_url: format!("https://example.invalid/{name}"),
+            preview_url: None,
+            share_url: None,
         })
     }
 

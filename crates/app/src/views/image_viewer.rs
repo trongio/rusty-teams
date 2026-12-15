@@ -291,7 +291,7 @@ impl ImageViewer {
             full_sizes: request
                 .items
                 .iter()
-                .map(|item| item.image.full_size())
+                .map(|item| item.original.clone().or_else(|| item.image.full_size()))
                 .collect(),
             items: request.items,
             scale: None,
@@ -1342,6 +1342,7 @@ mod tests {
                         height: Some(30),
                         alt: None,
                     },
+                    original: None,
                     sender_id: None,
                     author: "Ada".into(),
                     time: "10:00".into(),

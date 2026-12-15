@@ -103,7 +103,8 @@ impl DriveItem {
     }
 }
 
-fn shared_file(body: serde_json::Value) -> Result<SharedFile> {
+/// Reads a Graph `driveItem` answer.
+pub fn shared_file(body: serde_json::Value) -> Result<SharedFile> {
     let item: SharedItem = serde_json::from_value(body)?;
     let download_url = item
         .download_url

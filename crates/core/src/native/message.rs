@@ -190,6 +190,14 @@ fn file_attachments(properties: &Value) -> Vec<Value> {
                 "contentType": "reference",
                 "contentUrl": url,
                 "name": text(file, &["fileName", "title"]),
+                "previewUrl": file
+                    .pointer("/filePreview/previewUrl")
+                    .and_then(Value::as_str)
+                    .filter(|url| chatsvc::is_ams_object_url(url)),
+                "shareUrl": file
+                    .pointer("/fileInfo/shareUrl")
+                    .and_then(Value::as_str)
+                    .filter(|url| crate::call_event::is_personal_share_link(url)),
             }))
         })
         .collect()
@@ -430,6 +438,34 @@ mod tests {
             html,
             r#"<p>see</p><attachment id="c1"></attachment><attachment id="f1"></attachment>"#
         );
+    }
+
+    #[test]
+    fn a_shared_picture_keeps_its_teams_preview() {
+        let preview_of = |preview: &str| {
+            let files = json!([{
+                "itemid": "f1",
+                "fileName": "shot.png",
+                "fileInfo": {"fileUrl": "https://my.microsoftpersonalcontent.com/personal/a/shot.png"},
+                "filePreview": {"previewUrl": preview, "previewHeight": 166, "previewWidth": 720},
+            }]);
+            let message = native(
+                "RichText/Html",
+                "<p></p>",
+                json!({"files": files.to_string()}),
+            );
+            let record =
+                crate::mapping::message_record(CHAT, &graph_message(CHAT, &message).unwrap())
+                    .unwrap();
+            crate::stored::files(&record)[0]
+                .preview()
+                .map(|image| image.url)
+        };
+        let ams = "https://us-api.asm.skype.com/v1/objects/0-example/views/imgo";
+        assert_eq!(preview_of(ams).as_deref(), Some(ams));
+        // An untrusted preview is dropped; the file's own OneDrive thumbnail takes its place.
+        let fallback = preview_of("https://tracker.example/pixel.png").unwrap();
+        assert!(fallback.starts_with("https://graph.microsoft.com/v1.0/shares/u!"));
     }
 
     #[test]

@@ -108,6 +108,8 @@ impl AnnouncementBanner {
             name: None,
             content: Some(self.content()),
             teams_app_id: Some(ANNOUNCEMENT_APP_ID.to_owned()),
+            preview_url: None,
+            share_url: None,
         }
     }
 

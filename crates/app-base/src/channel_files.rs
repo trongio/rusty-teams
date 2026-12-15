@@ -99,6 +99,8 @@ pub fn file_card(entry: &DriveEntry) -> FileCard {
         content_type: None,
         size: Some(entry.size),
         open_url: entry.web_url.clone(),
+        preview_url: None,
+        share_url: None,
     }
 }
 

@@ -275,6 +275,8 @@ pub(crate) fn attachment_info(attachment: &Attachment) -> AttachmentInfo {
         }),
         unavailable: false,
         teams_app_id: attachment.teams_app_id.clone(),
+        preview_url: attachment.preview_url.clone(),
+        share_url: attachment.share_url.clone(),
     }
 }
 

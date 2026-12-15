@@ -163,6 +163,8 @@ pub struct AppState {
     personal_realtime_started: bool,
     /// Receipts awaiting the personal transport; retried on the next open or session reconnect.
     pending_receipts: Arc<Mutex<HashMap<String, String>>>,
+    /// Personal chats already reloaded for missing sharing links, once per run.
+    share_links_requested: std::collections::HashSet<String>,
     pub sidebar: Sidebar,
     pub selection: Option<Selection>,
     pub late_arrivals: LateArrivals,
@@ -421,6 +423,7 @@ impl AppState {
             personal_image_cache: None,
             personal_realtime_started: false,
             pending_receipts: Arc::new(Mutex::new(HashMap::new())),
+            share_links_requested: Default::default(),
             sidebar,
             selection: None,
             late_arrivals: LateArrivals::default(),
@@ -1135,6 +1138,38 @@ impl AppState {
     /// Personal Teams Free has no Graph SyncEngine; inline AMS and public images download
     /// through the personal page-fetch session (or anonymous HTTP for public CDN/GIF URLs)
     /// and cache on disk so GPUI can render them instead of staying on "Loading image".
+    /// Reloads an opened personal chat whose cached files were stored without their sharing link;
+    /// without it OneDrive refuses previews and downloads of many files.
+    pub fn refresh_personal_share_links(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.personal_session.clone() else {
+            return;
+        };
+        if !self
+            .share_links_requested
+            .insert(conversation_id.to_owned())
+        {
+            return;
+        }
+        let (store, conversation) = (self.store.clone(), conversation_id.to_owned());
+        cx.spawn(async move |this, cx| {
+            let target = conversation.clone();
+            let refreshed = app_base::runtime::spawn(async move {
+                let missing = store
+                    .messages(&target, None, SHARE_LINK_LOOKBACK)
+                    .is_ok_and(|messages| messages.iter().any(teams_core::misses_share_link));
+                missing
+                    && crate::outbox::refresh_personal_conversation(&session, &store, &target).await
+            })
+            .await
+            .unwrap_or(false);
+            if refreshed {
+                this.update(cx, |_, cx| cx.emit(AppEvent::Messages(conversation)))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
     fn request_personal_images(
         &mut self,
         session: session::Session,
@@ -2165,6 +2200,8 @@ impl AppState {
     }
 }
 
+/// How many cached messages of an opened chat are checked for files without a sharing link.
+const SHARE_LINK_LOOKBACK: usize = 200;
 const MAX_PERSONAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 fn personal_public_http_client() -> Result<&'static reqwest::Client, String> {
@@ -2189,6 +2226,19 @@ async fn download_personal_image(
 ) -> Result<std::path::PathBuf, String> {
     let (bytes, content_type) = if chatsvc::personal::personal_image_url(key).is_some() {
         let image = chatsvc::personal::download_image(session, key)
+            .await
+            .map_err(|error| error.to_string())?;
+        (image.bytes, image.content_type)
+    } else if let Some(item_url) = chatsvc::personal::shared_content_item_url(key) {
+        let bytes = crate::personal_files::load_personal_picture(
+            session,
+            &item_url,
+            MAX_PERSONAL_IMAGE_BYTES,
+        )
+        .await?;
+        (bytes, String::new())
+    } else if chatsvc::personal::is_shared_file_thumbnail(key) {
+        let image = chatsvc::personal::download_file_thumbnail(session, key)
             .await
             .map_err(|error| error.to_string())?;
         (image.bytes, image.content_type)
