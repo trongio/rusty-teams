@@ -120,7 +120,10 @@ struct Roster {
     members: Vec<NativeMember>,
     /// The thread's [`THREAD_PROPERTIES`]. `None` when the thread was not read.
     properties: Option<Value>,
+    /// When the thread was read, or when a repeated read failed.
     read_at: DateTime<Utc>,
+    /// The server does not give this chat any more; this is what was known before.
+    refused: bool,
 }
 
 impl Roster {
@@ -130,6 +133,7 @@ impl Roster {
             members: members.to_vec(),
             properties: properties.cloned(),
             read_at: Utc::now(),
+            refused: false,
         }
     }
 }
@@ -457,12 +461,14 @@ async fn sync_once(
             cache.read_failures.remove(&chat.id);
             continue;
         }
+        let last_message = last_message_of(chat);
         let times = cache
             .read_failures
             .get(&chat.id)
+            .filter(|failure| failure.last_message == last_message)
             .map_or(0, |failure| failure.times + 1);
         let failure = ReadFailure {
-            last_message: last_message_of(chat),
+            last_message,
             times,
             at: Instant::now(),
         };
@@ -566,15 +572,19 @@ fn used_properties(properties: &Value) -> Value {
 }
 
 /// The listed chats with the oldest rosters past [`ROSTER_MAX_AGE`], at most one per lane.
-fn old_rosters(rosters: &Rosters, conversations: &[Value]) -> HashSet<String> {
+fn old_rosters(
+    rosters: &Rosters,
+    conversations: &[Value],
+    csa_ids_with_members: &HashSet<String>,
+) -> HashSet<String> {
     let before = Utc::now() - ROSTER_MAX_AGE;
     let mut old: Vec<_> = conversations
         .iter()
         .filter_map(|conversation| {
             let chat_id = conversation.get("id").and_then(Value::as_str)?;
             let roster = rosters.get(chat_id)?;
-            (!roster.version.is_empty() && roster.read_at < before)
-                .then(|| (roster.read_at, chat_id.to_owned()))
+            let needed = !roster.version.is_empty() && !csa_ids_with_members.contains(chat_id);
+            (needed && roster.read_at < before).then(|| (roster.read_at, chat_id.to_owned()))
         })
         .collect();
     old.sort();
@@ -613,6 +623,7 @@ fn saved_rosters(store: &Store) -> Rosters {
                 members: roster.members,
                 properties: Some(roster.properties),
                 read_at: roster.read_at,
+                refused: false,
             };
             (chat_id, roster)
         })
@@ -623,7 +634,7 @@ fn saved_rosters(store: &Store) -> Rosters {
 fn save_rosters(store: &Store, rosters: &Rosters) {
     let read: HashMap<&String, SavedRoster> = rosters
         .iter()
-        .filter(|(_, roster)| !roster.version.is_empty())
+        .filter(|(_, roster)| !roster.version.is_empty() && !roster.refused)
         .filter_map(|(chat_id, roster)| {
             let saved = SavedRoster {
                 version: roster.version.clone(),
@@ -657,7 +668,7 @@ async fn map_chatsvc_conversations(
     csa_ids_with_members: &HashSet<String>,
     rosters: &mut Rosters,
 ) -> Vec<store::ChatRecord> {
-    let old_rosters = old_rosters(rosters, conversations);
+    let old_rosters = old_rosters(rosters, conversations, csa_ids_with_members);
     let unknown_rosters = conversations
         .iter()
         .filter(|conversation| personal_chat_type(conversation, None).is_some())
@@ -736,8 +747,10 @@ async fn map_chatsvc_conversations(
                                     (preserved, None)
                                 });
                             if refused(&error) {
-                                // Without properties it is not saved, so the next run asks again.
-                                let roster = Roster::new(version, &fallback.0, None);
+                                let roster = Roster {
+                                    refused: true,
+                                    ..Roster::new(version, &fallback.0, fallback.1.as_ref())
+                                };
                                 rosters.insert(chat_id.to_owned(), roster);
                             } else if let Some(roster) = rosters.get_mut(chat_id) {
                                 roster.read_at = Utc::now();
@@ -1514,7 +1527,14 @@ mod tests {
         let read = Roster::new("1".into(), &members, Some(&used_properties(&thread)));
         let rosters = Rosters::from([
             ("19:read".into(), read.clone()),
-            ("19:refused".into(), Roster::new("1".into(), &members, None)),
+            (
+                "19:refused".into(),
+                Roster {
+                    refused: true,
+                    ..read.clone()
+                },
+            ),
+            ("19:unread".into(), Roster::new("1".into(), &members, None)),
             (
                 "19:unversioned".into(),
                 Roster::new(String::new(), &members, Some(&json!({}))),
@@ -1550,13 +1570,16 @@ mod tests {
             rosters.insert(chat_id.clone(), roster);
             listed.push(json!({ "id": chat_id }));
         }
-        let old = old_rosters(&rosters, &listed);
+        let none = HashSet::new();
+        let old = old_rosters(&rosters, &listed, &none);
         assert_eq!(
             old,
             HashSet::from(["19:4", "19:5", "19:6", "19:7"].map(str::to_owned))
         );
-        assert_eq!(old_rosters(&rosters, &listed[..3]).len(), 2);
-        assert!(old_rosters(&rosters, &listed[..1]).is_empty());
+        assert_eq!(old_rosters(&rosters, &listed[..3], &none).len(), 2);
+        assert!(old_rosters(&rosters, &listed[..1], &none).is_empty());
+        let from_csa = HashSet::from(["19:7".to_owned()]);
+        assert!(!old_rosters(&rosters, &listed, &from_csa).contains("19:7"));
     }
 
     #[test]
