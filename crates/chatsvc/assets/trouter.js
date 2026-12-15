@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 7;
+  const VERSION = 8;
   const GLOBAL_NAME = '__chatsvcTrouter';
   const BINDING_NAME = '__chatsvcRealtime';
   const EPID_KEY = '__chatsvcEpid';
@@ -21,6 +21,7 @@
   const FORWARD_CALLBACKS = false;
   const RINGABLE = false;
   const PERSONAL_RINGS = false;
+  const PRODUCT_CONTEXT = null;
   const CALLBACK_PREFIX = 'callAgent/';
   const CALLBACK_REPLY_TIMEOUT_MS = 5000;
 
@@ -177,7 +178,8 @@
       const body = {
         clientDescription: {appId: registration.appId, aesKey: '', languageId: twin ? '' : 'en-US', platform: 'chrome',
           templateKey: registration.templateKey, platformUIVersion: UI_VERSION,
-          ...(twin || (RINGABLE && !PERSONAL_RINGS) ? {productContext: ''} : {})},
+          ...(PRODUCT_CONTEXT !== null ? {productContext: PRODUCT_CONTEXT}
+            : twin || (RINGABLE && !PERSONAL_RINGS) ? {productContext: ''} : {})},
         registrationId, nodeId: '',
         transports: {TROUTER: [{context: '', path: state.surl, ttl: 3600}]},
       };

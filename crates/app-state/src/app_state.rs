@@ -204,6 +204,8 @@ pub struct AppState {
     pub notice: Option<Notice>,
     pub connection_banner: crate::connection_banner::BannerTiming,
     pub live_retry: Option<Arc<tokio::sync::Notify>>,
+    /// Starts the next personal sync pass at once.
+    personal_nudge: Option<Arc<tokio::sync::Notify>>,
     pub notice_count: u64,
     pub followed_presence: Vec<crate::presence_follow::FollowedPerson>,
     pub dismissed_absence_notices: std::collections::HashSet<String>,
@@ -475,6 +477,7 @@ impl AppState {
             notice: None,
             connection_banner: Default::default(),
             live_retry: None,
+            personal_nudge: None,
             notice_count: 0,
             followed_presence: Vec::new(),
             dismissed_absence_notices: Default::default(),
@@ -1473,7 +1476,13 @@ impl AppState {
                             });
                         }
                     }
+                    RealtimeEvent::Message(event) if announces_messages(event.kind) => {
+                        let _ = this.update(cx, |state, _| state.nudge_personal_sync());
+                    }
                     RealtimeEvent::Status(status) if status.kind != StatusKind::Connected => {
+                        if status.kind == StatusKind::MessageLoss {
+                            let _ = this.update(cx, |state, _| state.nudge_personal_sync());
+                        }
                         crate::diagnostics::record(format!(
                             "personal realtime: {:?} {}",
                             status.kind, status.detail
@@ -1484,6 +1493,12 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    fn nudge_personal_sync(&self) {
+        if let Some(nudge) = &self.personal_nudge {
+            nudge.notify_one();
+        }
     }
 
     pub fn request_presence(&mut self, user_ids: Vec<String>, cx: &mut Context<Self>) {
@@ -2058,6 +2073,7 @@ impl AppState {
                 }
             }
             BackendEvent::LiveRetry(retry) => self.live_retry = Some(retry),
+            BackendEvent::PersonalNudge(nudge) => self.personal_nudge = Some(nudge),
             BackendEvent::Calls(launcher) => {
                 launcher.set_default_camera(self.call_camera.clone());
                 launcher.set_default_mic(self.call_mic);
@@ -2313,6 +2329,17 @@ impl AppState {
 
 /// How many cached messages of an opened chat are checked for files without a sharing link.
 const SHARE_LINK_LOOKBACK: usize = 200;
+/// Whether the event means that a chat has something to fetch.
+fn announces_messages(kind: chatsvc::EventKind) -> bool {
+    use chatsvc::EventKind::{
+        MessageUpdate, NewMessage, PinsChanged, ThreadActivity, ThreadUpdate,
+    };
+    matches!(
+        kind,
+        NewMessage | MessageUpdate | ThreadUpdate | ThreadActivity | PinsChanged
+    )
+}
+
 /// Marks a person without a picture. Rows saved as `not-found` came from a lookup without the
 /// profile's picture address, so they are asked again.
 const NO_PERSONAL_PICTURE: &str = "no-picture";
@@ -2440,6 +2467,15 @@ mod tests {
     use crate::backend::BackendEvent;
     use crate::data::Person;
     use store::Sidebar;
+
+    #[test]
+    fn only_events_with_something_to_fetch_start_a_pass() {
+        use chatsvc::EventKind;
+        assert!(super::announces_messages(EventKind::NewMessage));
+        assert!(super::announces_messages(EventKind::MessageUpdate));
+        assert!(!super::announces_messages(EventKind::Typing));
+        assert!(!super::announces_messages(EventKind::ReadReceipt));
+    }
 
     fn chat(id: &str, title: &str, unread: bool) -> ChatRecord {
         ChatRecord {

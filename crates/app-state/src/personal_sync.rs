@@ -27,6 +27,7 @@ use crate::backend::{BackendEvent, ConnectionState, EventSender};
 use crate::call::CallLauncher;
 
 const CONNECT_RETRY: Duration = Duration::from_secs(8);
+/// Between passes without news: the fallback while the realtime socket is away.
 const SYNC_INTERVAL: Duration = Duration::from_secs(8);
 /// Favorites, sections and reactions change rarely, mostly on another device.
 const ACCOUNT_INTERVAL: Duration = Duration::from_secs(60);
@@ -80,6 +81,8 @@ pub async fn supervise_personal(
             }
         }
     };
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    let _ = events.send(BackendEvent::PersonalNudge(nudge.clone()));
     // Lets the outbox send through the same page-fetch session once it is connected.
     let _ = events.send(BackendEvent::PersonalSession(session.clone()));
     let rings = events.clone();
@@ -111,7 +114,11 @@ pub async fn supervise_personal(
                 )));
             }
         }
-        tokio::time::sleep(SYNC_INTERVAL).await;
+        // A nudge during the pass starts the next one right after it.
+        tokio::select! {
+            _ = tokio::time::sleep(SYNC_INTERVAL) => {}
+            _ = nudge.notified() => {}
+        }
     }
 }
 

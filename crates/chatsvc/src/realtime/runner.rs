@@ -26,11 +26,17 @@ const WORK_CALLING_REGISTRATION: &str =
     "{appId: 'SkypeSpacesWeb', templateKey: 'SkypeSpacesWeb_2.6'}";
 const PERSONAL_CALLING_REGISTRATION: &str =
     "{appId: 'SkypeSpacesWeb', templateKey: 'TFLSkypeSpacesWeb_2.0'}";
-const REGISTRATION_CHOICE: &str = "RINGABLE ? CALLING_REGISTRATION : WORKER_REGISTRATION";
+const WORK_MESSAGE_REGISTRATION: &str =
+    "{appId: 'TeamsCDLWebWorker', templateKey: 'TeamsCDLWebWorker_2.6'}";
+/// With the calling template, or without the product context, the service accepts the endpoint but
+/// sends it no message events (seen live).
+const PERSONAL_MESSAGE_REGISTRATION: &str =
+    "{appId: 'TeamsCDLWebWorker', templateKey: 'TeamsCDLWebWorker_2.7'}";
+const NO_PRODUCT_CONTEXT: &str = "const PRODUCT_CONTEXT = null;";
+const PERSONAL_PRODUCT_CONTEXT: &str = "const PRODUCT_CONTEXT = 'TFL';";
 const WORK_UA: &str = "ua: 'TeamsCDL'";
 const PERSONAL_UA: &str = "ua: 'SkypeSpaces'";
 const WORK_PLATFORM: &str = "platform: 'chrome'";
-const PERSONAL_PLATFORM: &str = "platform: 'edgeChromium'";
 const NO_RING_CONTEXT: &str = "{context: '', path: state.surl";
 /// Teams Free sends call rings only to endpoints of this context (`pnhContext` of its web client).
 const PERSONAL_RING_CONTEXT: &str = "{context: 'TFL', path: state.surl";
@@ -38,7 +44,7 @@ const PERSONAL_RINGS_OFF: &str = "const PERSONAL_RINGS = false;";
 const WORK_UI_VERSION: &str = "const UI_VERSION = '1415/26091712213';";
 /// The service accepts an endpoint with an older version or another platform than the web
 /// client's, but then sends it no rings from other people (seen live).
-const PERSONAL_RING_UI_VERSION: &str = "const UI_VERSION = '1415/26121018742';";
+const PERSONAL_UI_VERSION: &str = "const UI_VERSION = '1415/26121018742';";
 const STOP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The page worker with this instance's names baked in.
@@ -72,15 +78,15 @@ impl PageScript {
                 .replace(WORK_REGISTRAR, PERSONAL_REGISTRAR)
                 .replace(BEARER_HEADER, SKYPE_HEADER)
                 .replace(WORK_CALLING_REGISTRATION, PERSONAL_CALLING_REGISTRATION)
-                .replace(REGISTRATION_CHOICE, "CALLING_REGISTRATION")
+                .replace(WORK_MESSAGE_REGISTRATION, PERSONAL_MESSAGE_REGISTRATION)
+                .replace(WORK_UI_VERSION, PERSONAL_UI_VERSION)
                 .replace(WORK_UA, PERSONAL_UA);
             worker_source = if config.ringable {
                 worker_source
                     .replace(NO_RING_CONTEXT, PERSONAL_RING_CONTEXT)
                     .replace(PERSONAL_RINGS_OFF, "const PERSONAL_RINGS = true;")
-                    .replace(WORK_UI_VERSION, PERSONAL_RING_UI_VERSION)
             } else {
-                worker_source.replace(WORK_PLATFORM, PERSONAL_PLATFORM)
+                worker_source.replace(NO_PRODUCT_CONTEXT, PERSONAL_PRODUCT_CONTEXT)
             };
         }
         PageScript {
@@ -510,14 +516,7 @@ mod tests {
         );
         assert!(!script.worker_source.contains("{X-Skypetoken"));
         assert!(!script.worker_source.contains(", X-Skypetoken"));
-        assert!(script.worker_source.contains(PERSONAL_CALLING_REGISTRATION));
-        assert!(
-            script
-                .worker_source
-                .contains("const registration = CALLING_REGISTRATION;")
-        );
         assert!(script.worker_source.contains(PERSONAL_UA));
-        assert!(script.worker_source.contains(PERSONAL_PLATFORM));
 
         let ensure = script.personal_ensure_body();
         assert!(ensure.contains("api/auth/v2.0/authz/consumer"));
@@ -535,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn a_personal_calling_endpoint_registers_like_the_web_client() {
+    fn personal_endpoints_register_like_the_web_client() {
         let script = |ringable| {
             PageScript::new(&RealtimeConfig {
                 ringable,
@@ -547,13 +546,23 @@ mod tests {
         for part in [
             PERSONAL_RING_CONTEXT,
             "const PERSONAL_RINGS = true;",
-            PERSONAL_RING_UI_VERSION,
+            PERSONAL_CALLING_REGISTRATION,
+            NO_PRODUCT_CONTEXT,
+            PERSONAL_UI_VERSION,
             WORK_PLATFORM,
         ] {
             assert!(ringing.contains(part), "{part}");
         }
         let quiet = script(false);
-        for part in [NO_RING_CONTEXT, PERSONAL_RINGS_OFF, WORK_UI_VERSION] {
+        for part in [
+            REGISTRATION_OFF,
+            NO_RING_CONTEXT,
+            PERSONAL_RINGS_OFF,
+            PERSONAL_MESSAGE_REGISTRATION,
+            PERSONAL_PRODUCT_CONTEXT,
+            PERSONAL_UI_VERSION,
+            WORK_PLATFORM,
+        ] {
             assert!(quiet.contains(part), "{part}");
         }
     }

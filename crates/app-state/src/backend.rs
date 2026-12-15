@@ -109,6 +109,8 @@ pub enum BackendEvent {
     Typing(TypingEvent),
     Synced(DateTime<Utc>),
     LiveRetry(Arc<Notify>),
+    /// Starts the next personal sync pass at once, when Teams announces a message.
+    PersonalNudge(Arc<Notify>),
     Orgs(Vec<app_base::orgs::Org>),
     /// Microsoft refused the open guest org's tokens while the home org still signs in.
     GuestOrgRefused(String),
@@ -149,6 +151,7 @@ impl BackendEvent {
             BackendEvent::Typing(_) => "Typing".into(),
             BackendEvent::Synced(_) => "Synced".into(),
             BackendEvent::LiveRetry(_) => "LiveRetry".into(),
+            BackendEvent::PersonalNudge(_) => "PersonalNudge".into(),
             BackendEvent::Orgs(_) => "Orgs".into(),
             BackendEvent::GuestOrgRefused(_) => "GuestOrgRefused".into(),
             BackendEvent::OrgMessage(_) => "OrgMessage".into(),
