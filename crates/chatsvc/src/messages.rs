@@ -352,8 +352,10 @@ fn edit_body(message_id: &str, html: &str) -> Value {
 }
 
 fn rich_text_body(html: &str, display_name: &str, properties: &Value) -> Value {
+    let client_message_id = new_client_message_id();
+    note_sent_here(&client_message_id);
     json!({
-        "clientmessageid": new_client_message_id(),
+        "clientmessageid": client_message_id,
         "content": html,
         "messagetype": "RichText/Html",
         "contenttype": "text",
@@ -373,6 +375,30 @@ pub(crate) fn new_client_message_id() -> String {
     let mut id = format!("{first}{second}");
     id.truncate(CLIENT_MESSAGE_ID_LENGTH);
     id
+}
+
+/// Client message ids of the latest messages this process sent, oldest first. An id is noted
+/// before its message goes out, so the server's echo never comes ahead of it.
+static SENT_HERE: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const SENT_HERE_LIMIT: usize = 500;
+
+fn note_sent_here(client_message_id: &str) {
+    let mut sent = SENT_HERE.lock().unwrap_or_else(|error| error.into_inner());
+    if sent.len() == SENT_HERE_LIMIT {
+        sent.pop_front();
+    }
+    sent.push_back(client_message_id.to_owned());
+}
+
+/// Whether `native`, a message of the signed-in user, may come from this process. One without a
+/// client message id may.
+pub fn may_be_sent_here(native: &Value) -> bool {
+    let Some(id) = crate::id_text(&native["clientmessageid"]) else {
+        return true;
+    };
+    let sent = SENT_HERE.lock().unwrap_or_else(|error| error.into_inner());
+    sent.contains(&id)
 }
 
 fn typing_body(active: bool) -> Value {

@@ -434,6 +434,12 @@ async fn post_message_sends_rich_text_to_the_reply_thread_and_returns_the_arriva
     assert_eq!(body["amsreferences"], serde_json::json!([]));
     let client_message_id = body["clientmessageid"].as_str().unwrap();
     assert!((2..=19).contains(&client_message_id.len()));
+    let echo = |id: &str| serde_json::json!({"clientmessageid": id});
+    assert!(chatsvc::messages::may_be_sent_here(&echo(
+        client_message_id
+    )));
+    assert!(!chatsvc::messages::may_be_sent_here(&echo("from-a-phone")));
+    assert!(chatsvc::messages::may_be_sent_here(&serde_json::json!({})));
     assert!(
         client_message_id
             .chars()

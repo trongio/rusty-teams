@@ -1506,8 +1506,9 @@ impl AppState {
         .detach();
     }
 
-    /// Shows a message the socket brought, ahead of the sync pass that fetches the chat. Own new
-    /// messages are left to the send that is still settling, or they would show twice.
+    /// Shows a message the socket brought, ahead of the sync pass that fetches the chat. New
+    /// messages sent from here are left to the send that is still settling, or they would show
+    /// twice; the user's messages from another device show like anyone's.
     fn show_live_message(&mut self, message: &chatsvc::LiveMessage, cx: &mut Context<Self>) {
         let conversation_id = &message.conversation_id;
         if !self.personal_socket_caught_up || self.mode.read_only {
@@ -1530,6 +1531,7 @@ impl AppState {
             }
         } else if record.sender_id.is_some()
             && record.sender_id.as_ref() == self.directory.me.as_ref().map(|me| &me.user_id)
+            && chatsvc::messages::may_be_sent_here(&message.native)
         {
             return;
         }
@@ -2557,6 +2559,10 @@ mod tests {
         assert!(show(live("3", "ada", "edit of an old one", true)).is_empty());
         assert_eq!(show(live("4", "ada", "hi", false)), ["<p>hi</p>"]);
         assert_eq!(show(live("4", "ada", "hi!", true)), ["<p>hi!</p>"]);
+        let mut phone = live("5", "me", "from my phone", false);
+        phone.native["clientmessageid"] = "771".into();
+        assert!(show(phone.clone()).contains(&"<p>from my phone</p>".to_owned()));
+        assert_eq!(show(phone).len(), 2);
     }
 
     #[test]
