@@ -449,7 +449,7 @@ fn gallery_body(
     );
     let size = TileSize::sixteen_by_nine(grid.tile_width.floor());
     let upright = match page.tiles.as_slice() {
-        [only] if page.own && model.is_one_to_one() => state
+        [only] if page.own && model.is_one_to_one() && model.is_fitted(&only.mri) => state
             .call
             .as_ref()
             .and_then(|call| {

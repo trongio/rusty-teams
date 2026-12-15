@@ -187,6 +187,14 @@ fn demo_consult_target() -> TransferCandidate {
     }
 }
 
+/// Takes the new pictures over and notes who holds their phone upright.
+fn apply_pictures(call: &mut ActiveCall, cx: &mut App) {
+    call.pictures.apply(&call.video, cx);
+    for (mri, upright) in call.pictures.upright_people() {
+        call.model.set_upright(&mri, upright);
+    }
+}
+
 /// Clears the pictures and share stage of a share or camera that is no longer on.
 pub(super) fn drop_stopped_media(call: &mut ActiveCall, cx: &mut App) {
     if call.model.local_share_source.is_none() {
@@ -674,7 +682,7 @@ impl AppState {
         };
         match update {
             CallUpdate::VideoReady => {
-                call.pictures.apply(&call.video, cx);
+                apply_pictures(call, cx);
                 CallMedia::changed(&media, cx);
                 return;
             }
@@ -830,7 +838,7 @@ impl AppState {
             // the hub sends no `VideoReady` again until they are.
             // Shares and the camera that stopped while held were never cleared.
             if let Some(call) = self.call.as_mut() {
-                call.pictures.apply(&call.video, cx);
+                apply_pictures(call, cx);
                 drop_stopped_media(call, cx);
             }
         }

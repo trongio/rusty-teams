@@ -53,6 +53,20 @@ impl CallPictures {
             .map(|shown| shown.image.clone())
     }
 
+    /// Whose picture is taller than wide, among the people with one.
+    pub fn upright_people(&self) -> Vec<(String, bool)> {
+        self.shown
+            .iter()
+            .filter_map(|(key, shown)| match key {
+                VideoKey::Person(mri) => {
+                    let size = shown.image.size(0);
+                    Some((mri.clone(), size.height > size.width))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn forget(&mut self, key: &VideoKey, cx: &mut App) {
         if let Some(previous) = self.shown.remove(key) {
             cx.drop_image(previous.image, None);

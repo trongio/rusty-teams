@@ -787,13 +787,12 @@ impl ConversationView {
             return;
         }
         let original = self.own_record(&edit.message_id, cx);
-        let kept_images = original
-            .as_ref()
-            .filter(|_| engine.is_none())
-            .map(|record| teams_core::edit_preserved(record).images_html)
-            .unwrap_or_default();
+        let personal_html = personal_edit_html(original.as_ref(), outgoing.html());
         if let Some(mut record) = original.clone() {
-            record.body_html = format!("{}{kept_images}", outgoing.html());
+            record.body_html = match engine.is_none() {
+                true => personal_html.clone(),
+                false => outgoing.html(),
+            };
             record.edited_at = Some(Utc::now());
             record.subject = edited_subject(record.subject, subject.as_deref());
             let _ = store.upsert_messages(std::slice::from_ref(&record));
@@ -821,11 +820,14 @@ impl ConversationView {
             } else {
                 let session = personal_session.expect("personal session");
                 let messages = chatsvc::personal::messages(&session);
-                // The composer edits the text only; the pictures of the message stay.
-                let html = format!("{}{kept_images}", sent.html());
-                chatsvc::personal::edit_html(&messages, &conversation_id, &edit.message_id, &html)
-                    .await
-                    .map_err(|error| error.to_string())
+                chatsvc::personal::edit_html(
+                    &messages,
+                    &conversation_id,
+                    &edit.message_id,
+                    &personal_html,
+                )
+                .await
+                .map_err(|error| error.to_string())
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -981,6 +983,13 @@ async fn finish_uploads(
     Ok(())
 }
 
+/// The body of an edited personal message. The composer edits the text only, so the pictures of
+/// the message are added to it again, as the engine does for work accounts.
+fn personal_edit_html(original: Option<&MessageRecord>, text_html: String) -> String {
+    let images = original.map(|record| teams_core::edit_preserved(record).images_html);
+    text_html + &images.unwrap_or_default()
+}
+
 fn settle_send(
     this: &WeakEntity<ConversationView>,
     app: &Entity<AppState>,
@@ -1032,8 +1041,25 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
     use store::{OutboxRecord, OutboxState, OutboxTarget, Store};
 
-    use super::{Delivered, right_click_drops_quote, settle_outbox_row};
+    use super::{Delivered, personal_edit_html, right_click_drops_quote, settle_outbox_row};
     use crate::app_state::{AppState, Mode};
+
+    #[test]
+    fn an_edited_personal_message_keeps_its_pictures_once() {
+        let picture = r#"<img src="https://us-api.asm.skype.com/v1/objects/0-a/views/imgo">"#;
+        let emoji = r#"<img itemtype="http://schema.skype.com/Emoji" src="https://x/smile.png">"#;
+        let mut record = store::MessageRecord {
+            body_html: format!("<p>before {emoji}</p><p>{picture}</p>"),
+            ..Default::default()
+        };
+        for text in ["<p>after</p>", "<p>again</p>"] {
+            record.body_html = personal_edit_html(Some(&record), text.to_owned());
+            assert!(record.body_html.starts_with(text));
+            assert_eq!(record.body_html.matches("/views/imgo").count(), 1);
+            assert!(!record.body_html.contains("smile.png"));
+        }
+        assert_eq!(personal_edit_html(None, "<p>x</p>".into()), "<p>x</p>");
+    }
 
     /// The conversation that sent it is gone: the reply still clears or fails the row, so it does
     /// not come back as unsent next to the delivered message.

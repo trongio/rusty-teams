@@ -135,7 +135,7 @@ pub(super) fn speaker_layer(state: &AppState, model: &CallModel, now: Instant) -
         Some(image) if image.size(0).height > image.size(0).width => h_flex()
             .size_full()
             .justify_center()
-            // The picture's own shape gives the width: an upright phone is shown whole.
+            // At its own width and the window's height the default fit shows it whole.
             .child(img(ImageSource::Render(image)).flex_none().h_full())
             .into_any_element(),
         Some(image) => cover(image).into_any_element(),
@@ -179,7 +179,14 @@ pub(super) fn self_view(state: &AppState, model: &CallModel, now: Instant) -> Op
             .rounded(px(6.))
             .border_1()
             .border_color(theme::border_strong())
-            .child(cover(image))
+            .child(
+                super::call_view::picture_filling(
+                    image,
+                    SELF_VIEW_WIDTH - 2.,
+                    SELF_VIEW_HEIGHT - 2.,
+                )
+                .object_fit(ObjectFit::Cover),
+            )
             .into_any_element(),
     )
 }

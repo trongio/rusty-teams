@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -317,7 +317,10 @@ pub struct CallModel {
     pub own_role: Option<MeetingRole>,
     pub capability: MeetingCapability,
     pub pinned: Option<String>,
-    pub fitted: HashSet<String>,
+    /// The choice between the whole picture (`true`) and a filled tile, per person who got one.
+    pub fitted: HashMap<String, bool>,
+    /// People whose picture is taller than wide: a phone held upright.
+    pub upright: HashSet<String>,
     pub captions: CaptionState,
     pub caption_lines: Vec<CaptionLine>,
     pub transcript: Transcript,
@@ -389,7 +392,8 @@ impl CallModel {
             own_role: None,
             capability: MeetingCapability::default(),
             pinned: None,
-            fitted: HashSet::new(),
+            fitted: HashMap::new(),
+            upright: HashSet::new(),
             captions: CaptionState::Off,
             caption_lines: Vec::new(),
             transcript: Transcript::default(),
@@ -782,13 +786,25 @@ impl CallModel {
         self.refresh_layout(Instant::now());
     }
 
+    /// Filling a wide tile with an upright picture cuts off most of it, so a one-to-one call
+    /// shows it whole until the user chooses otherwise.
     pub fn is_fitted(&self, mri: &str) -> bool {
-        self.fitted.contains(mri)
+        self.fitted
+            .get(mri)
+            .copied()
+            .unwrap_or_else(|| self.is_one_to_one() && self.upright.contains(mri))
     }
 
     pub fn toggle_fit(&mut self, mri: &str) {
-        if !self.fitted.remove(mri) {
-            self.fitted.insert(mri.to_owned());
+        let fitted = !self.is_fitted(mri);
+        self.fitted.insert(mri.to_owned(), fitted);
+    }
+
+    pub fn set_upright(&mut self, mri: &str, upright: bool) {
+        if upright {
+            self.upright.insert(mri.to_owned());
+        } else {
+            self.upright.remove(mri);
         }
     }
 
@@ -1850,6 +1866,23 @@ mod tests {
         assert!(!model.is_fitted("8:orgid:b"));
         model.toggle_fit("8:orgid:a");
         assert!(!model.is_fitted("8:orgid:a"));
+    }
+
+    #[test]
+    fn an_upright_picture_is_whole_in_a_one_to_one_call_until_the_user_fills_the_tile() {
+        let mut call = CallModel::people("Ana", &[("8:orgid:a".into(), "Ana".into())]);
+        assert!(!call.is_fitted("8:orgid:a"));
+        call.set_upright("8:orgid:a", true);
+        assert!(call.is_fitted("8:orgid:a"));
+        call.toggle_fit("8:orgid:a");
+        assert!(!call.is_fitted("8:orgid:a"));
+        // The choice outlives turning the phone.
+        call.set_upright("8:orgid:a", false);
+        call.toggle_fit("8:orgid:a");
+        assert!(call.is_fitted("8:orgid:a"));
+        let mut meeting = meeting_with_me();
+        meeting.set_upright("8:orgid:a", true);
+        assert!(!meeting.is_fitted("8:orgid:a"));
     }
 
     #[test]
