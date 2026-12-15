@@ -348,10 +348,14 @@ try {
   if (built.error) return built.error;
   let response = await fetch(args.url, built.init);
   if (response.status === 401 && (!acquired.fresh || args.authMode === "cookie")) {
-    cache.token = null;
-    cache.expires = 0;
+    // Another request may have renewed it already.
+    const renewed = cache.token && cache.token !== acquired.token;
+    if (!renewed) {
+      cache.token = null;
+      cache.expires = 0;
+    }
     cache.imageAuthExpires = 0;
-    acquired = await acquireSkype(true);
+    acquired = await acquireSkype(!renewed);
     if (acquired.error) return acquired.error;
     if (args.authMode === "cookie") {
       const primed = await ensureImageAuthCookie(acquired.token, true);

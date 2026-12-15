@@ -41,6 +41,12 @@ const TRACKED_CHATS: usize = 500;
 const META_USER_ID: &str = "me_user_id";
 const META_DISPLAY_NAME: &str = "me_display_name";
 const META_TENANT_ID: &str = "me_tenant_id";
+/// Chats whose newest messages still have to be read. Kept over a restart: the chat row already
+/// names the new message, so nothing else would tell that reading it failed.
+const META_TO_READ: &str = "personal.chats_to_read";
+/// How often chats are read again although their newest message is the same. Catches an edit or a
+/// reaction the socket lost, in the chats where the store cannot tell.
+const REREAD_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const META_CSA_SYNC_TOKEN: &str = "personal.csa_sync_token.v2";
 
 /// How many requests a pass has open at a time. Each lane is its own connection to the page, so
@@ -53,7 +59,8 @@ fn lanes(session: &Session) -> Lanes {
     std::array::from_fn(|_| PersonalCookieTransport::new(&session.with_independent_page_queue()))
 }
 
-/// Runs `fetch` for every chat, [`LANES`] at a time, started in the order of `chat_ids`.
+/// Runs `fetch` for every chat, [`LANES`] at a time, started in the order of `chat_ids`. Each takes
+/// a lane that is free, so a slow request holds up only its own.
 fn on_lanes<'a, L: Sync, T, F>(
     lanes: &'a [L; LANES],
     chat_ids: Vec<String>,
@@ -63,8 +70,20 @@ where
     F: Future<Output = T> + 'a,
     T: 'a,
 {
-    futures_util::stream::iter(chat_ids.into_iter().enumerate())
-        .map(move |(index, chat_id)| fetch(&lanes[index % LANES], chat_id))
+    let free = Arc::new(Mutex::new(lanes.iter().collect::<Vec<_>>()));
+    let fetch = Arc::new(fetch);
+    futures_util::stream::iter(chat_ids)
+        .map(move |chat_id| {
+            let (free, fetch) = (free.clone(), fetch.clone());
+            async move {
+                let lane = free.lock().ok().and_then(|mut free| free.pop());
+                let answer = fetch(lane.unwrap_or(&lanes[0]), chat_id).await;
+                if let (Some(lane), Ok(mut free)) = (lane, free.lock()) {
+                    free.push(lane);
+                }
+                answer
+            }
+        })
         .buffer_unordered(LANES)
 }
 
@@ -85,6 +104,7 @@ struct SyncCache {
     /// previews its own way and some chats have no messages, so comparing with the store alone
     /// would read those chats again on every pass.
     read_up_to: HashMap<String, LastMessage>,
+    read_up_to_since: Option<Instant>,
     rosters: HashMap<String, (String, Vec<NativeMember>, Option<Value>)>,
     full_conversations_synced: bool,
     account_read_at: Option<Instant>,
@@ -336,15 +356,26 @@ async fn sync_once(
     .await;
 
     let chats = merge_chats(csa_chats, chatsvc_chats);
+    if cache
+        .read_up_to_since
+        .is_none_or(|since| since.elapsed() >= REREAD_INTERVAL)
+    {
+        cache.read_up_to_since = Some(Instant::now());
+        cache.read_up_to.clear();
+    }
+    let mut to_read = chats_to_read(store);
     let refresh: HashSet<_> = chats
         .iter()
         .filter(|chat| {
-            cache.read_up_to.get(&chat.id) != Some(&last_message_of(chat))
-                && chat_needs_messages(stored.get(store, &chat.id).as_ref(), store, chat)
+            to_read.contains(&chat.id)
+                || cache.read_up_to.get(&chat.id) != Some(&last_message_of(chat))
+                    && chat_needs_messages(stored.get(store, &chat.id).as_ref(), store, chat)
         })
         .map(|chat| chat.id.clone())
         .collect();
 
+    to_read.extend(refresh.iter().cloned());
+    set_chats_to_read(store, &to_read);
     let changed_chats: Vec<_> = chats
         .iter()
         .filter(|chat| chat_changed(stored.get(store, &chat.id).as_ref(), chat))
@@ -357,6 +388,8 @@ async fn sync_once(
 
     let read = fetch_changed_messages(lanes, store, events, &chats, &refresh).await;
     let fetched = read.len();
+    to_read.retain(|chat_id| !read.contains(chat_id));
+    set_chats_to_read(store, &to_read);
     cache.read_up_to.extend(
         chats
             .iter()
@@ -422,9 +455,18 @@ fn map_csa_chats(
         .collect()
 }
 
-/// Turns consumer `chatsvc/consumer/v1/users/ME/conversations` rows into store rows, fetching
-/// `threads/{id}` rosters when a `19:…` thread is new or its `rosterVersion` changed.
-#[allow(clippy::too_many_arguments)]
+/// The server will not give this chat, so asking again is no use.
+fn refused(error: &chatsvc::Error) -> bool {
+    matches!(
+        error,
+        chatsvc::Error::AccessDenied
+            | chatsvc::Error::Session(session::Error::Api {
+                status: 403 | 404,
+                ..
+            })
+    )
+}
+
 fn roster_version(conversation: &Value) -> String {
     conversation
         .pointer("/threadProperties/rosterVersion")
@@ -432,6 +474,9 @@ fn roster_version(conversation: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// Turns consumer `chatsvc/consumer/v1/users/ME/conversations` rows into store rows, fetching
+/// `threads/{id}` rosters when a `19:…` thread is new or its `rosterVersion` changed.
+#[allow(clippy::too_many_arguments)]
 async fn map_chatsvc_conversations(
     lanes: &Lanes,
     store: &Store,
@@ -519,14 +564,7 @@ async fn map_chatsvc_conversations(
                                     .unwrap_or_default();
                                 (preserved, None)
                             });
-                        if matches!(
-                            error,
-                            chatsvc::Error::AccessDenied
-                                | chatsvc::Error::Session(session::Error::Api {
-                                    status: 403 | 404,
-                                    ..
-                                })
-                        ) {
+                        if refused(&error) {
                             rosters.insert(
                                 chat_id.to_owned(),
                                 (version, fallback.0.clone(), fallback.1.clone()),
@@ -889,6 +927,21 @@ fn merge_chats(
 
 /// Fetches and stores messages for the chats named by `refresh`. Returns how many chats got
 /// a successful GET, which is the only pass that can bring new display names.
+fn chats_to_read(store: &Store) -> HashSet<String> {
+    store
+        .meta(META_TO_READ)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn set_chats_to_read(store: &Store, chat_ids: &HashSet<String>) {
+    if *chat_ids != chats_to_read(store) {
+        let _ = store.set_meta(META_TO_READ, &json!(chat_ids).to_string());
+    }
+}
+
 /// Returns the chats whose messages were read.
 async fn fetch_changed_messages(
     lanes: &Lanes,
@@ -913,6 +966,9 @@ async fn fetch_changed_messages(
             Ok(messages) => messages,
             Err(error) => {
                 log::warn!("personal messages for {chat_id}: {error}");
+                if refused(&error) {
+                    read.insert(chat_id);
+                }
                 continue;
             }
         };
@@ -925,7 +981,10 @@ async fn fetch_changed_messages(
             .collect();
         if !records.is_empty() {
             let _ = teams_core::note_personal_gap(store, &chat_id, &records);
-            let _ = store.upsert_messages(&records);
+            if let Err(error) = store.upsert_messages(&records) {
+                log::warn!("personal messages for {chat_id} not stored: {error}");
+                continue;
+            }
             let _ = events.send(BackendEvent::Core(CoreEvent::MessagesChanged {
                 conversation_id: chat_id.clone(),
             }));
@@ -1270,6 +1329,33 @@ mod tests {
         assert_eq!(most.load(Ordering::SeqCst), LANES);
         assert_eq!(*started.lock().unwrap(), ids);
         assert_eq!(done.len(), ids.len());
+    }
+
+    #[test]
+    fn chats_still_to_read_survive_a_restart() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(chats_to_read(&store).is_empty());
+        let waiting = HashSet::from(["19:a".to_owned(), "19:b".to_owned()]);
+        set_chats_to_read(&store, &waiting);
+        assert_eq!(chats_to_read(&store), waiting);
+        set_chats_to_read(&store, &HashSet::new());
+        assert!(chats_to_read(&store).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_request_holds_up_only_its_own_lane() {
+        let lanes = [0, 1, 2, 3];
+        let ids: Vec<String> = (0..12).map(|id| id.to_string()).collect();
+        let used: Vec<(String, i32)> = on_lanes(&lanes, ids, async |lane, id: String| {
+            let wait = if id == "0" { 200 } else { 1 };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            (id, *lane)
+        })
+        .collect()
+        .await;
+        let (slow, lane) = used.last().unwrap();
+        assert_eq!(slow, "0");
+        assert_eq!(used.iter().filter(|(_, used)| used == lane).count(), 1);
     }
 
     #[test]
