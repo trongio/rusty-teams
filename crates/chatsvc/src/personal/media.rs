@@ -88,6 +88,34 @@ pub async fn download_avatar(session: &Session, user_id: &str) -> Result<LinkIma
 
 /// The picture address in the person's profile. `None` without a profile or picture.
 async fn profile_image_uri(session: &Session, mri: &str) -> Result<Option<String>> {
+    Ok(profile(session, mri)
+        .await?
+        .and_then(|body| image_uri_of(&body)))
+}
+
+/// The name a person gave their account, for someone who wrote nothing yet.
+pub async fn profile_name(session: &Session, user_id: &str) -> Result<Option<String>> {
+    let legacy = (!user_id.contains(':')).then(|| format!("8:{user_id}"));
+    for mri in std::iter::once(mri_for_user_id(user_id)).chain(legacy) {
+        if let Some(name) = profile(session, &mri)
+            .await?
+            .and_then(|body| name_of(&body))
+        {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+fn name_of(body: &Value) -> Option<String> {
+    body.pointer("/value/displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "Unknown User")
+        .map(str::to_owned)
+}
+
+async fn profile(session: &Session, mri: &str) -> Result<Option<Value>> {
     let args = json!({
         "url": format!("{}/", user_url(mri)),
         "method": "GET",
@@ -102,7 +130,7 @@ async fn profile_image_uri(session: &Session, mri: &str) -> Result<Option<String
         return Ok(None);
     }
     ensure_success(&answer)?;
-    Ok(image_uri_of(&answer.body))
+    Ok(Some(answer.body))
 }
 
 fn image_uri_of(body: &Value) -> Option<String> {
@@ -293,6 +321,14 @@ mod tests {
         );
         assert_eq!(image_uri_of(&json!({"value": {"imageUri": ""}})), None);
         assert_eq!(image_uri_of(&json!({"value": null})), None);
+        assert_eq!(
+            name_of(&json!({"value": {"displayName": " Ada "}})).as_deref(),
+            Some("Ada")
+        );
+        assert_eq!(
+            name_of(&json!({"value": {"displayName": "Unknown User"}})),
+            None
+        );
     }
 
     #[test]

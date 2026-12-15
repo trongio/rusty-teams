@@ -2196,6 +2196,7 @@ impl AppState {
                 self.resend_outbox(cx);
                 self.refresh_own_status(cx);
                 cx.emit(AppEvent::Directory);
+                cx.emit(AppEvent::Status);
             }
         }
         cx.notify();

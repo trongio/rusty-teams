@@ -2589,6 +2589,71 @@ mod tests {
         })
     }
 
+    /// A browser that is there but never answers, so no other thread wakes the test.
+    struct Silent;
+
+    impl session::Transport for Silent {
+        fn check(&self) -> session::BoxFuture<'_, session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn open(
+            &self,
+            _app: session::App,
+            _with_events: bool,
+        ) -> session::BoxFuture<'_, session::Result<Option<session::OpenedTab>>> {
+            Box::pin(std::future::pending())
+        }
+        fn wake(&self, _app: session::App) -> session::BoxFuture<'_, session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn diagnose(&self) -> session::BoxFuture<'_, session::Result<session::Diagnosis>> {
+            Box::pin(async {
+                Ok(session::Diagnosis {
+                    login_pending: false,
+                    app_tab_open: false,
+                })
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_personal_chat_opened_before_the_connection_loads_older_messages_after_it(
+        cx: &mut TestAppContext,
+    ) {
+        // The store is read on the network runtime.
+        cx.executor().allow_parking();
+        let (view, _, _) = long_cached_chat(cx);
+        while loaded_and_loader(&view, cx).1 {
+            cx.update(|cx| view.update(cx, |this, cx| this.request_older(cx)));
+            cx.run_until_parked();
+        }
+        let session = app_base::runtime::handle()
+            .block_on(session::Session::with_transport(
+                Arc::new(Silent),
+                session::SessionConfig::for_personal(),
+            ))
+            .unwrap();
+        cx.update(|cx| {
+            let app = view.read(cx).app.clone();
+            app.update(cx, |state, cx| {
+                state.personal_session = Some(session);
+                cx.emit(crate::app_state::AppEvent::Status);
+            });
+        });
+        cx.run_until_parked();
+        assert!(loaded_and_loader(&view, cx).1, "the loader row is back");
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.request_older(cx);
+                let current = this.current.as_ref().unwrap();
+                assert!(
+                    current.loading_older || current.older_failures > 0,
+                    "older messages are asked for"
+                );
+            })
+        });
+    }
+
     #[gpui_kit::test]
     fn cached_history_pages_in_on_scroll_up_until_the_start(cx: &mut TestAppContext) {
         let (view, _, total) = long_cached_chat(cx);

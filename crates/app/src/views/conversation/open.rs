@@ -942,9 +942,25 @@ impl ConversationView {
         });
         cx.notify();
     }
+    /// A personal chat gets its new messages from the account's sync. What is left for an opened
+    /// one is who read it, and drawing it again when it was opened before the connection: only
+    /// then older messages can be loaded.
+    fn start_personal_fetch(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.current.as_mut() else {
+            return;
+        };
+        if std::mem::replace(&mut current.fetched, true) {
+            return;
+        }
+        self.refresh_receipts(self.sync_generation, cx);
+        self.rebuild(false, cx);
+    }
     pub(super) fn start_fetch(&mut self, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
         let (engine, demo_sync) = (state.engine.clone(), state.mode.demo_sync);
+        if engine.is_none() && state.personal_session.is_some() {
+            return self.start_personal_fetch(cx);
+        }
         if engine.is_none() && demo_sync.is_none() {
             return;
         }

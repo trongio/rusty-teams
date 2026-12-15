@@ -3,7 +3,7 @@
 //! Uses page-fetch chatsvc/CSA on `teams.live.com`. No Graph SyncEngine.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use app_base::presence_link;
@@ -45,6 +45,9 @@ struct SyncCache {
     rosters: HashMap<String, (String, Vec<NativeMember>, Option<Value>)>,
     full_conversations_synced: bool,
     account_read_at: Option<Instant>,
+    /// Names from profiles, for people who wrote nothing the cache holds.
+    profile_names: Arc<Mutex<HashMap<String, String>>>,
+    names_looked_up: HashSet<String>,
 }
 
 /// The signed-in display name recorded by [`remember_me`], for the outbox's personal send
@@ -123,6 +126,38 @@ async fn read_account(session: Session, store: Arc<Store>, events: EventSender) 
     }
 }
 
+/// Asks for the profile of every member still without a name, once per run. The next pass uses
+/// the answers.
+fn look_up_names(session: &Session, store: &Store, cache: &mut SyncCache) {
+    let unnamed: HashSet<String> = store
+        .recent_chats(TRACKED_CHATS)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|chat| chat.members)
+        .filter(|member| is_placeholder_name(&member.display_name))
+        .filter_map(|member| member.user_id)
+        .filter(|user_id| cache.names_looked_up.insert(user_id.clone()))
+        .collect();
+    if unnamed.is_empty() {
+        return;
+    }
+    let session = session.with_independent_page_queue();
+    let names = cache.profile_names.clone();
+    tokio::spawn(async move {
+        for user_id in unnamed {
+            match chatsvc::personal::profile_name(&session, &user_id).await {
+                Ok(Some(name)) => {
+                    if let Ok(mut names) = names.lock() {
+                        names.insert(user_id, name);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::debug!("personal profile name: {error}"),
+            }
+        }
+    });
+}
+
 /// Names the pass did not bring come from the store. Without them a member would be saved as
 /// unknown and get the name back a moment later, which shows as flickering initials.
 fn fill_known_names(store: &Store, hints: &mut HashMap<String, String>) {
@@ -196,6 +231,15 @@ async fn sync_once(
     };
     let (updates, conversations) = conversations;
     collect_name_hints_from_conversations(&conversations, &mut name_hints);
+    // The list is here; members, names and messages of the first pass can take a minute more.
+    let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
+    if let Ok(names) = cache.profile_names.lock() {
+        for (user_id, name) in names.iter() {
+            name_hints
+                .entry(user_id.clone())
+                .or_insert_with(|| name.clone());
+        }
+    }
     fill_known_names(store, &mut name_hints);
 
     let my_user_id = store.meta(META_USER_ID).ok().flatten().unwrap_or_default();
@@ -240,6 +284,7 @@ async fn sync_once(
     }
 
     let fetched = fetch_changed_messages(&transport, store, events, &chats, &refresh).await;
+    look_up_names(session, store, cache);
     // Names only arrive with messages, so a pass that fetched nothing has nothing to retitle.
     if fetched > 0 && enrich_titles_from_messages(store, &my_user_id) {
         let _ = events.send(BackendEvent::Core(CoreEvent::SidebarChanged));

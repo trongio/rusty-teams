@@ -29,8 +29,8 @@ pub use hosts::{
 };
 pub use media::{
     download_avatar, download_file_thumbnail, download_image, is_shared_file_thumbnail, item_at,
-    personal_avatar_url, personal_image_url, shared_content_item_url, shared_file_item,
-    upload_image,
+    personal_avatar_url, personal_image_url, profile_name, shared_content_item_url,
+    shared_file_item, upload_image,
 };
 pub use people::{PersonalPerson, search_people};
 pub use presence::{
