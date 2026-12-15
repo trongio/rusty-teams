@@ -71,6 +71,13 @@ impl Selection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageJump {
+    pub selection: Selection,
+    pub message_id: String,
+    pub root_message_id: Option<String>,
+}
+
 pub enum AppEvent {
     Sidebar,
     Activity,
@@ -115,6 +122,8 @@ pub enum AppEvent {
     },
     /// A new message in an org that is not open in this window.
     OrgMessage(crate::org_watch::OrgMessage),
+    /// For the window: show another org, or leave a refused one.
+    Org(crate::org_actions::OrgRequest),
     /// User-visible state changed and no more specific event applies.
     /// Prefer [`AppState::changed`]. Plain `notify` stays for presence, typing,
     /// and call timers/chrome (call windows still observe those).
@@ -192,11 +201,13 @@ pub struct AppState {
     pub org_unread: HashMap<String, HashSet<String>>,
     /// Tenant ids of the other orgs that refuse to renew their session until the user signs in.
     pub org_sign_in: HashSet<String>,
-    /// Tenant id of the guest org this start left because Microsoft refused its sign-in; told once online.
-    pub refused_org: Option<String>,
-    /// A failed org restart is told once; the refused guest org asks for it again on every retry.
-    pub(crate) org_restart_failure_shown: bool,
-    pub pending_jump: Option<(String, String)>,
+    /// Whether the window shows this state's org. The others stay loaded behind it.
+    pub shown: bool,
+    /// Opens the account's guest orgs once the home org signed in; only the home org's state has it.
+    pub org_opener: Option<crate::backend::OrgOpener>,
+    /// Another loaded org holds the call: one call at a time across orgs, like Teams.
+    pub call_elsewhere: bool,
+    pub pending_jump: Option<MessageJump>,
     pub cards: CardState,
     pub task_dialog: Option<TaskDialogState>,
     pub bot_apps: HashMap<String, Vec<ChatApp>>,
@@ -470,8 +481,9 @@ impl AppState {
             orgs: app_base::orgs::Orgs::default(),
             org_unread: HashMap::new(),
             org_sign_in: HashSet::new(),
-            refused_org: None,
-            org_restart_failure_shown: false,
+            shown: true,
+            org_opener: None,
+            call_elsewhere: false,
             pending_jump: None,
             cards: CardState::default(),
             task_dialog: None,
@@ -1318,7 +1330,19 @@ impl AppState {
         message_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.pending_jump = Some((selection.conversation_id().to_owned(), message_id));
+        self.jump_to(
+            MessageJump {
+                selection,
+                message_id,
+                root_message_id: None,
+            },
+            cx,
+        );
+    }
+
+    pub fn jump_to(&mut self, jump: MessageJump, cx: &mut Context<Self>) {
+        let selection = jump.selection.clone();
+        self.pending_jump = Some(jump);
         if self.selection.as_ref() == Some(&selection) {
             cx.emit(AppEvent::Jump);
         } else {
@@ -2092,15 +2116,6 @@ impl AppState {
                     // The account that signed in works: the next refusal may retry SSO off again.
                     app_base::account_context::clear_os_sso_refused(&self.account);
                 }
-                // Kept until the org list can name the org.
-                if self.connection == ConnectionState::Online
-                    && let Some(tenant_id) = self.refused_org.clone()
-                    && self.announce_refused_org(&tenant_id, cx)
-                {
-                    // It gets no live watch this start, so nothing would mark it later.
-                    self.org_sign_in.insert(tenant_id);
-                    self.refused_org = None;
-                }
                 self.refresh_connection_banner(cx);
                 cx.emit(AppEvent::Status);
             }
@@ -2234,6 +2249,10 @@ impl AppState {
                 self.apply_recording_rights();
                 cx.emit(AppEvent::Status);
             }
+            BackendEvent::Opener(opener) => {
+                self.org_opener = Some(opener);
+                cx.emit(AppEvent::Status);
+            }
             BackendEvent::GuestOrgRefused(tenant_id) => {
                 self.leave_refused_guest_org(&tenant_id, cx)
             }
@@ -2244,6 +2263,7 @@ impl AppState {
                     self.org_sign_in.remove(&org_id)
                 };
                 if changed {
+                    cx.emit(AppEvent::Status);
                     cx.notify();
                 }
             }
@@ -2572,6 +2592,34 @@ mod tests {
         assert!(super::announces_messages(EventKind::MessageUpdate));
         assert!(!super::announces_messages(EventKind::Typing));
         assert!(!super::announces_messages(EventKind::ReadReceipt));
+    }
+
+    /// Rows saved by a lookup that could not find pictures must not hide them for good.
+    #[gpui_kit::test]
+    fn only_a_recent_answer_says_a_person_has_no_picture(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let save = |user_id: &str, marker: &str, days: i64| {
+            let row = store::AvatarRecord {
+                user_id: user_id.into(),
+                bytes: None,
+                content_type: marker.into(),
+                fetched_at: Utc::now() - Duration::days(days),
+            };
+            store.upsert_avatar(&row).unwrap();
+        };
+        save("old-lookup", "not-found", 0);
+        save("recent", super::NO_PERSONAL_PICTURE, 1);
+        save("expired", super::NO_PERSONAL_PICTURE, 4);
+        let mode = Mode {
+            context: app_base::account_context::TeamsContext::Personal,
+            ..Mode::default()
+        };
+        let app = cx.new(|_| AppState::new(store.clone(), mode));
+        app.read_with(cx, |state, _| {
+            assert!(state.cached_avatar_for_mode("old-lookup").is_none());
+            assert!(state.cached_avatar_for_mode("recent").is_some());
+            assert!(state.cached_avatar_for_mode("expired").is_none());
+        });
     }
 
     fn chat(id: &str, title: &str, unread: bool) -> ChatRecord {

@@ -286,6 +286,34 @@ pub fn parse_presences(body: &Value) -> Vec<UserPresence> {
 mod tests {
     use super::*;
 
+    /// Only the host with this name reaches a server, as for an account of that region.
+    struct Region(&'static str);
+
+    impl MessageTransport for Region {
+        async fn send(&self, request: Request) -> ChatResult<ApiResponse> {
+            let reached = request.url.contains(self.0);
+            Ok(ApiResponse {
+                status: if reached { 200 } else { 0 },
+                retry_after: None,
+                body: json!([]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_redirect_falls_back_to_the_accounts_region() {
+        for region in ["//noam.", "//apac.", "//emea."] {
+            let answer = ask_presence(&Region(region), &["8:live:a".to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(answer.status, 200, "{region}");
+        }
+        let nowhere = ask_presence(&Region("//nowhere."), &["8:live:a".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(nowhere.status, 0);
+    }
+
     #[test]
     fn own_status_requests_move_to_the_personal_host() {
         let request = personal_request(Request::get(
