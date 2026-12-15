@@ -945,6 +945,13 @@ fn edited_subject(stored: Option<String>, edited: Option<&str>) -> Option<String
     }
 }
 
+/// The body of an edited personal message. The composer edits the text only, so the pictures of
+/// the message are added to it again, as the engine does for work accounts.
+fn personal_edit_html(original: Option<&MessageRecord>, text_html: String) -> String {
+    let images = original.map(|record| teams_core::edit_preserved(record).images_html);
+    text_html + &images.unwrap_or_default()
+}
+
 /// Whether a right-click on `clicked` drops the composer's quote instead of quoting it: only when that very
 /// message is quoted and no edit is in progress.
 fn right_click_drops_quote(quoted: Option<&str>, editing: bool, clicked: &str) -> bool {
@@ -981,13 +988,6 @@ async fn finish_uploads(
         store.put_outbox(&record).ok();
     }
     Ok(())
-}
-
-/// The body of an edited personal message. The composer edits the text only, so the pictures of
-/// the message are added to it again, as the engine does for work accounts.
-fn personal_edit_html(original: Option<&MessageRecord>, text_html: String) -> String {
-    let images = original.map(|record| teams_core::edit_preserved(record).images_html);
-    text_html + &images.unwrap_or_default()
 }
 
 fn settle_send(

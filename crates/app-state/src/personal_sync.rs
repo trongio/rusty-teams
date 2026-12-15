@@ -255,6 +255,9 @@ async fn sync_once(
         .as_ref()
         .map(|updates| map_csa_chats(store, updates, &my_user_id, &stored, &name_hints))
         .unwrap_or_default();
+    if let Some(updates) = &updates {
+        remember_listed_mris(updates);
+    }
     let csa_ids_with_members: HashSet<String> = csa_chats
         .iter()
         .filter(|chat| !chat.members.is_empty())
@@ -431,6 +434,7 @@ async fn map_chatsvc_conversations(
                 }
             }
         } else if chat_id.starts_with("8:") {
+            chatsvc::personal::remember_mri(chat_id);
             let mut list = Vec::new();
             if !my_user_id.is_empty() {
                 list.push(NativeMember {
@@ -641,6 +645,21 @@ fn personal_chat_type(
         return Some("group");
     }
     None
+}
+
+/// The chat list names the members of some chats, which then need no roster of their own.
+fn remember_listed_mris(updates: &Value) {
+    let chats = updates.get("chats").and_then(Value::as_array);
+    for member in chats
+        .into_iter()
+        .flatten()
+        .filter_map(|chat| chat.get("members").and_then(Value::as_array))
+        .flatten()
+    {
+        if let Some(mri) = member.get("mri").and_then(Value::as_str) {
+            chatsvc::personal::remember_mri(mri);
+        }
+    }
 }
 
 /// Parses members from `GET /api/chatsvc/consumer/v1/threads/{id}`, accepting `8:live:…`,
@@ -1105,6 +1124,17 @@ mod tests {
     use store::{ChatRecord, MemberRecord, MessageRecord};
 
     use super::*;
+
+    #[test]
+    fn members_in_the_chat_list_keep_their_exact_account() {
+        remember_listed_mris(&json!({
+            "chats": [{"id": "19:a", "members": [{"mri": "8:listed.skype.name"}]}, {"id": "19:b"}]
+        }));
+        assert_eq!(
+            chatsvc::personal::mri_for_user_id("listed.skype.name"),
+            "8:listed.skype.name"
+        );
+    }
 
     #[test]
     fn remember_me_reads_users_array() {

@@ -68,29 +68,36 @@ pub async fn download_avatar(session: &Session, user_id: &str) -> Result<LinkIma
         .then(|| format!("8:{user_id}"))
         .filter(|legacy| *legacy != primary);
     let mut first_refusal = None;
+    let mut profile_error = None;
     for mri in std::iter::once(primary).chain(legacy) {
         // Without the profile the picture may still load. If it does not, the profile's error is
         // returned: a passing failure must not be saved as "no picture".
-        let (image_uri, profile_error) = match profile_image_uri(session, &mri).await {
-            Ok(image_uri) => (image_uri, None),
-            Err(error) => (None, Some(error)),
+        let image_uri = match profile_image_uri(session, &mri).await {
+            Ok(image_uri) => image_uri,
+            Err(error) => {
+                profile_error.get_or_insert(error);
+                None
+            }
         };
         match download_avatar_mri(session, &mri, image_uri.as_deref()).await {
             Ok(image) if !image.bytes.is_empty() => return Ok(image),
             Ok(image) => {
-                first_refusal.get_or_insert(profile_error.map_or(Ok(image), Err));
+                first_refusal.get_or_insert(Ok(image));
             }
             Err(
                 error @ Error::Session(session::Error::Api {
                     status: 400 | 404, ..
                 }),
             ) => {
-                first_refusal.get_or_insert(Err(profile_error.unwrap_or(error)));
+                first_refusal.get_or_insert(Err(error));
             }
             Err(error) => return Err(error),
         }
     }
-    first_refusal.expect("at least one address was tried")
+    match profile_error {
+        Some(error) => Err(error),
+        None => first_refusal.expect("at least one address was tried"),
+    }
 }
 
 /// The picture address in the person's profile. `None` without a profile or picture.
