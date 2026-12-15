@@ -64,21 +64,28 @@ pub fn personal_avatar_url(mri: &str, image_uri: Option<&str>) -> String {
 /// legacy Skype `8:{id}`: only the right one has a profile with a picture address.
 pub async fn download_avatar(session: &Session, user_id: &str) -> Result<LinkImage> {
     let primary = mri_for_user_id(user_id);
-    let legacy = (!user_id.contains(':')).then(|| format!("8:{user_id}"));
+    let legacy = (!user_id.contains(':'))
+        .then(|| format!("8:{user_id}"))
+        .filter(|legacy| *legacy != primary);
     let mut first_refusal = None;
     for mri in std::iter::once(primary).chain(legacy) {
-        let image_uri = profile_image_uri(session, &mri).await?;
+        // Without the profile the picture may still load. If it does not, the profile's error is
+        // returned: a passing failure must not be saved as "no picture".
+        let (image_uri, profile_error) = match profile_image_uri(session, &mri).await {
+            Ok(image_uri) => (image_uri, None),
+            Err(error) => (None, Some(error)),
+        };
         match download_avatar_mri(session, &mri, image_uri.as_deref()).await {
             Ok(image) if !image.bytes.is_empty() => return Ok(image),
             Ok(image) => {
-                first_refusal.get_or_insert(Ok(image));
+                first_refusal.get_or_insert(profile_error.map_or(Ok(image), Err));
             }
             Err(
                 error @ Error::Session(session::Error::Api {
                     status: 400 | 404, ..
                 }),
             ) => {
-                first_refusal.get_or_insert(Err(error));
+                first_refusal.get_or_insert(Err(profile_error.unwrap_or(error)));
             }
             Err(error) => return Err(error),
         }

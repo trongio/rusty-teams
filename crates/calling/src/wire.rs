@@ -50,6 +50,11 @@ pub(crate) async fn personal_spec(session: &Session, spec: CallSpec) -> CallSpec
             mut callees,
             thread_id,
         } => {
+            // The member list has the exact account of each person, so a call never reaches someone
+            // else with the same name.
+            if !thread_id.is_empty() {
+                learn_members(session, &thread_id).await;
+            }
             let mris: Vec<String> = callees.iter().map(|callee| callee.mri.clone()).collect();
             let found = chatsvc::personal::account_mris(session, &mris).await;
             for (callee, mri) in callees.iter_mut().zip(found) {
@@ -58,6 +63,18 @@ pub(crate) async fn personal_spec(session: &Session, spec: CallSpec) -> CallSpec
             CallSpec::People { callees, thread_id }
         }
         meeting => meeting,
+    }
+}
+
+async fn learn_members(session: &Session, thread_id: &str) {
+    let transport = chatsvc::personal::PersonalCookieTransport::new(session);
+    let Ok(thread) = chatsvc::personal::fetch_thread(&transport, thread_id).await else {
+        return;
+    };
+    for member in thread["members"].as_array().into_iter().flatten() {
+        if let Some(mri) = member["id"].as_str() {
+            chatsvc::personal::remember_mri(mri);
+        }
     }
 }
 

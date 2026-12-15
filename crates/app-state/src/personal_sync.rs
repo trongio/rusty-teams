@@ -663,6 +663,7 @@ fn personal_thread_members(thread: &Value) -> Vec<NativeMember> {
             if user_id.is_empty() {
                 return None;
             }
+            chatsvc::personal::remember_mri(mri);
             Some(NativeMember {
                 user_id: user_id.to_owned(),
                 owner: member

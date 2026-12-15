@@ -7,7 +7,7 @@
 //! The enterprise host `presence.teams.microsoft.com` answers 401 for the consumer token, so
 //! personal presence must stay on this host.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -43,10 +43,11 @@ const LIVE_PREFIX: &str = "8:live:";
 const ORGID_PREFIX: &str = "8:orgid:";
 const OUT_OF_OFFICE: &str = "OutOfOffice";
 
-/// The service's code for an mri that no account has. It still answers `Offline` next to it.
-const NO_SUCH_ACCOUNT: i64 = 40401;
-/// Bare user id -> the mri the presence service found an account for.
-static FOUND_MRIS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+/// The service's code next to the presence of an account that exists. For an mri without an
+/// account it answers `Offline` with another code (40401).
+const ACCOUNT_FOUND: i64 = 20000;
+/// Bare user id -> its full mri, from a chat's member list or a presence lookup.
+static KNOWN_MRIS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 
 /// Chatsvc user ids are bare; consumer accounts address people as `8:live:…` mris, and accounts
 /// that began as a Skype name as `8:…`. The presence service tells the two apart.
@@ -55,7 +56,7 @@ pub fn mri_for_user_id(user_id: &str) -> String {
     if user_id.contains(':') {
         return user_id.to_owned();
     }
-    let found = FOUND_MRIS.lock().expect("mri lock").get(user_id).cloned();
+    let found = KNOWN_MRIS.lock().expect("mri lock").get(user_id).cloned();
     found.unwrap_or_else(|| format!("{LIVE_PREFIX}{user_id}"))
 }
 
@@ -75,7 +76,7 @@ pub async fn account_mris(session: &Session, mris: &[String]) -> Vec<String> {
         .map(|mri| match person(mri) {
             true => {
                 let id = bare_id(mri);
-                let found = FOUND_MRIS.lock().expect("mri lock").get(id).cloned();
+                let found = KNOWN_MRIS.lock().expect("mri lock").get(id).cloned();
                 found.unwrap_or_else(|| mri.clone())
             }
             false => mri.clone(),
@@ -85,7 +86,7 @@ pub async fn account_mris(session: &Session, mris: &[String]) -> Vec<String> {
 
 /// Every mri the bare `user_id` may stand for, until one is known.
 fn possible_mris(user_id: &str) -> Vec<String> {
-    let known = FOUND_MRIS.lock().expect("mri lock").contains_key(user_id);
+    let known = KNOWN_MRIS.lock().expect("mri lock").contains_key(user_id);
     if known || user_id.contains(':') || user_id.starts_with(".cid.") {
         return vec![mri_for_user_id(user_id)];
     }
@@ -96,36 +97,57 @@ fn possible_mris(user_id: &str) -> Vec<String> {
     mris
 }
 
-/// Drops the answers for an mri without an account when another form of the same id has one.
-fn existing_accounts(entries: Vec<Value>) -> Vec<Value> {
-    let is_missing =
-        |entry: &Value| entry.get("status").and_then(Value::as_i64) == Some(NO_SUCH_ACCOUNT);
-    let id_of = |entry: &Value| {
-        let mri = entry.get("mri").and_then(Value::as_str).unwrap_or_default();
-        bare_id(mri).to_owned()
+/// One answer per person. The same id can name two accounts, `8:live:x` and `8:x`: an account that
+/// exists wins over one that does not, then the form the caller asked for first (`8:live:`).
+fn existing_accounts(asked: &[String], entries: Vec<Value>) -> Vec<Value> {
+    let mri_of = |entry: &Value| {
+        let mri = entry.get("mri").and_then(Value::as_str);
+        mri.unwrap_or_default().to_owned()
     };
-    let found: HashSet<String> = entries
-        .iter()
-        .filter(|entry| !is_missing(entry))
-        .map(id_of)
-        .collect();
-    let mut missing = HashSet::new();
-    entries
-        .into_iter()
-        .filter(|entry| {
-            !is_missing(entry) || (!found.contains(&id_of(entry)) && missing.insert(id_of(entry)))
-        })
-        .collect()
+    let rank = |entry: &Value| {
+        let mri = mri_of(entry);
+        let asked_at = asked.iter().position(|asked| *asked == mri);
+        (!exists(entry), asked_at.unwrap_or(usize::MAX))
+    };
+    let mut best: HashMap<String, Value> = HashMap::new();
+    let mut order = Vec::new();
+    for entry in entries {
+        let id = bare_id(&mri_of(&entry)).to_owned();
+        match best.get(&id) {
+            Some(kept) if rank(kept) <= rank(&entry) => {}
+            Some(_) => {
+                best.insert(id, entry);
+            }
+            None => {
+                order.push(id.clone());
+                best.insert(id, entry);
+            }
+        }
+    }
+    order.iter().filter_map(|id| best.remove(id)).collect()
 }
 
-fn remember_mris(entries: &[Value]) {
-    let mut known = FOUND_MRIS.lock().expect("mri lock");
-    for entry in entries {
-        if entry.get("status").and_then(Value::as_i64) != Some(NO_SUCH_ACCOUNT)
-            && let Some(mri) = entry.get("mri").and_then(Value::as_str)
-        {
-            known.insert(bare_id(mri).to_owned(), mri.to_owned());
+/// Only an explicit success names an account; other codes also come with a placeholder presence.
+fn exists(entry: &Value) -> bool {
+    entry.get("status").and_then(Value::as_i64) == Some(ACCOUNT_FOUND)
+}
+
+fn remember_found(entries: &[Value]) {
+    let mut known = KNOWN_MRIS.lock().expect("mri lock");
+    for entry in entries.iter().filter(|entry| exists(entry)) {
+        if let Some(mri) = entry.get("mri").and_then(Value::as_str) {
+            known
+                .entry(bare_id(mri).to_owned())
+                .or_insert_with(|| mri.to_owned());
         }
+    }
+}
+
+/// Remembers the full mri of a chat member. It is exact, so it replaces what a lookup found.
+pub fn remember_mri(mri: &str) {
+    if mri.starts_with("8:") {
+        let mut known = KNOWN_MRIS.lock().expect("mri lock");
+        known.insert(bare_id(mri).to_owned(), mri.to_owned());
     }
 }
 
@@ -162,8 +184,8 @@ pub async fn presences(
         ensure_success(&answer)?;
         entries.extend(answer.body.as_array().cloned().unwrap_or_default());
     }
-    let entries = existing_accounts(entries);
-    remember_mris(&entries);
+    let entries = existing_accounts(&mris, entries);
+    remember_found(&entries);
     Ok(parse_presences(&Value::Array(entries)))
 }
 
@@ -174,8 +196,8 @@ async fn ask_presence<T: MessageTransport>(
     ask_region(transport, getpresence_request(mris)).await
 }
 
-/// Asks the host that answered last, then the others while the browser blocks the request
-/// (status 0). Any real answer, also an error, ends the search.
+/// Asks the host that answered last, then the others while the page gets no answer (status 0): a
+/// blocked redirect, but also no network or sign-in. Any real answer, also an error, ends it.
 async fn ask_region<T: MessageTransport>(
     transport: &T,
     request: Request,
@@ -193,9 +215,9 @@ async fn ask_region<T: MessageTransport>(
         };
         let answer = transport.send(request).await?;
         if answer.status != 0 {
-            if answer.is_success() {
-                ANSWERING_HOST.store(index, Ordering::Relaxed);
-            }
+            // After an error the next lookup starts at the global host again.
+            let next = if answer.is_success() { index } else { 0 };
+            ANSWERING_HOST.store(next, Ordering::Relaxed);
             return Ok(answer);
         }
         blocked.get_or_insert(answer);
@@ -334,13 +356,20 @@ mod tests {
         );
         assert_eq!(possible_mris(".cid.1"), ["8:live:.cid.1"]);
         let entry = |mri: &str, availability: &str, status: i64| json!({"mri": mri, "presence": {"availability": availability}, "status": status});
-        let entries = existing_accounts(vec![
-            entry("8:live:old.skype.name", "Offline", 40401),
-            entry("8:old.skype.name", "Available", 20000),
-            entry("8:live:nobody", "Offline", 40401),
-            entry("8:nobody", "Offline", 40401),
-        ]);
-        remember_mris(&entries);
+        let asked: Vec<String> = ["old.skype.name", "nobody"]
+            .iter()
+            .flat_map(|id| possible_mris(id))
+            .collect();
+        let entries = existing_accounts(
+            &asked,
+            vec![
+                entry("8:live:old.skype.name", "Offline", 40401),
+                entry("8:old.skype.name", "Available", 20000),
+                entry("8:live:nobody", "Offline", 40401),
+                entry("8:nobody", "Offline", 40401),
+            ],
+        );
+        remember_found(&entries);
         let parsed = parse_presences(&Value::Array(entries));
         let seen: Vec<_> = parsed
             .iter()
@@ -352,6 +381,32 @@ mod tests {
         );
         assert_eq!(mri_for_user_id("old.skype.name"), "8:old.skype.name");
         assert_eq!(mri_for_user_id("nobody"), "8:live:nobody");
+    }
+
+    #[test]
+    fn two_accounts_with_one_name_are_not_mixed_up() {
+        let entry = |mri: &str, availability: &str| json!({"mri": mri, "presence": {"availability": availability}, "status": 20000});
+        let asked = possible_mris("twin.name");
+        // The service answers in any order; the `8:live:` account is the one asked for first.
+        for answers in [
+            vec![
+                entry("8:live:twin.name", "Busy"),
+                entry("8:twin.name", "Available"),
+            ],
+            vec![
+                entry("8:twin.name", "Available"),
+                entry("8:live:twin.name", "Busy"),
+            ],
+        ] {
+            let kept = existing_accounts(&asked, answers);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0]["mri"], "8:live:twin.name");
+            remember_found(&kept);
+        }
+        assert_eq!(mri_for_user_id("twin.name"), "8:live:twin.name");
+        // The chat's member list says which of the two it is.
+        remember_mri("8:twin.name");
+        assert_eq!(possible_mris("twin.name"), ["8:twin.name"]);
     }
 
     #[test]

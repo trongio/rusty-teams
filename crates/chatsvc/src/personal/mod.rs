@@ -38,6 +38,7 @@ pub use people::{PersonalPerson, search_people};
 pub use presence::{
     CONSUMER_CLIENT_TYPE, CONSUMER_CLIENT_TYPE_HEADER, PERSONAL_PRESENCE_URL,
     PersonalPresenceTransport, account_mris, mri_for_user_id, presence_service, presences,
+    remember_mri,
 };
 pub use protocol::{PersonalError, PersonalOperation, PersonalProtocol, Result};
 pub use read_horizon::set_read_horizon;
