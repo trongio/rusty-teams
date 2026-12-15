@@ -42,6 +42,7 @@ async fn main() {
                 RealtimeEvent::Message(message) => format!("message {:?}", message.kind),
                 RealtimeEvent::Presence(entries) => format!("presence x{}", entries.len()),
                 RealtimeEvent::Typing(_) => "typing".to_owned(),
+                RealtimeEvent::LiveMessage(_) => "live message".to_owned(),
             };
             println!("{label}");
         }

@@ -206,6 +206,9 @@ pub struct AppState {
     pub live_retry: Option<Arc<tokio::sync::Notify>>,
     /// Starts the next personal sync pass at once.
     personal_nudge: Option<Arc<tokio::sync::Notify>>,
+    /// A sync pass ended since the socket last lost messages, so a message it brings follows the
+    /// stored ones without a gap.
+    personal_socket_caught_up: bool,
     pub notice_count: u64,
     pub followed_presence: Vec<crate::presence_follow::FollowedPerson>,
     pub dismissed_absence_notices: std::collections::HashSet<String>,
@@ -478,6 +481,7 @@ impl AppState {
             connection_banner: Default::default(),
             live_retry: None,
             personal_nudge: None,
+            personal_socket_caught_up: false,
             notice_count: 0,
             followed_presence: Vec::new(),
             dismissed_absence_notices: Default::default(),
@@ -1476,13 +1480,20 @@ impl AppState {
                             });
                         }
                     }
+                    RealtimeEvent::LiveMessage(message) => {
+                        let _ = this.update(cx, |state, cx| {
+                            state.show_live_message(&message, cx);
+                            state.nudge_personal_sync();
+                        });
+                    }
                     RealtimeEvent::Message(event) if announces_messages(event.kind) => {
                         let _ = this.update(cx, |state, _| state.nudge_personal_sync());
                     }
                     RealtimeEvent::Status(status) if status.kind != StatusKind::Connected => {
-                        if status.kind == StatusKind::MessageLoss {
-                            let _ = this.update(cx, |state, _| state.nudge_personal_sync());
-                        }
+                        let _ = this.update(cx, |state, _| {
+                            state.personal_socket_caught_up = false;
+                            state.nudge_personal_sync();
+                        });
                         crate::diagnostics::record(format!(
                             "personal realtime: {:?} {}",
                             status.kind, status.detail
@@ -1493,6 +1504,41 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Shows a message the socket brought, ahead of the sync pass that fetches the chat. Own new
+    /// messages are left to the send that is still settling, or they would show twice.
+    fn show_live_message(&mut self, message: &chatsvc::LiveMessage, cx: &mut Context<Self>) {
+        let conversation_id = &message.conversation_id;
+        if !self.personal_socket_caught_up || self.mode.read_only {
+            return;
+        }
+        let Ok(Some(_)) = self.store.chat(conversation_id) else {
+            return;
+        };
+        let Some(record) = teams_core::native::graph_message(conversation_id, &message.native)
+            .and_then(|graph| teams_core::message_record(conversation_id, &graph))
+        else {
+            return;
+        };
+        if message.update {
+            // A change to a message that is not loaded would leave an island in the history.
+            let ids = std::slice::from_ref(&record.message_id);
+            let stored = self.store.messages_by_id(conversation_id, ids);
+            if !stored.is_ok_and(|stored| !stored.is_empty()) {
+                return;
+            }
+        } else if record.sender_id.is_some()
+            && record.sender_id.as_ref() == self.directory.me.as_ref().map(|me| &me.user_id)
+        {
+            return;
+        }
+        if self.store.upsert_messages(&[record]).is_err() {
+            return;
+        }
+        self.clear_typists_who_sent(conversation_id, cx);
+        self.refresh_language_stamps(conversation_id, cx);
+        cx.emit(AppEvent::Messages(conversation_id.clone()));
     }
 
     fn nudge_personal_sync(&self) {
@@ -2208,6 +2254,7 @@ impl AppState {
                 cx.notify();
             }
             BackendEvent::Synced(time) => {
+                self.personal_socket_caught_up = true;
                 let first = self.last_sync.is_none();
                 self.last_sync = Some(time);
                 if !first {
@@ -2467,6 +2514,50 @@ mod tests {
     use crate::backend::BackendEvent;
     use crate::data::Person;
     use store::Sidebar;
+
+    #[gpui_kit::test]
+    fn a_message_from_the_socket_shows_once_the_sync_caught_up(cx: &mut TestAppContext) {
+        const CHAT: &str = "19:uni01_a@thread.v2";
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.upsert_chats(&[chat(CHAT, "Ada", false)]).unwrap();
+        let app = cx.new(|_| AppState::new(store.clone(), Mode::default()));
+        let live = |id: &str, from: &str, text: &str, update: bool| chatsvc::LiveMessage {
+            conversation_id: CHAT.into(),
+            update,
+            native: serde_json::json!({
+                "id": id, "messagetype": "RichText/Html", "content": format!("<p>{text}</p>"),
+                "from": format!("https://x/v1/users/ME/contacts/8:live:{from}"),
+                "imdisplayname": from, "originalarrivaltime": "2026-12-15T12:00:00.0000000Z",
+                "composetime": "2026-12-15T12:00:00.0000000Z", "properties": {}
+            }),
+        };
+        let mut show = |message: chatsvc::LiveMessage| {
+            app.update(cx, |state, cx| state.show_live_message(&message, cx));
+            let rows = store.messages(CHAT, None, 10).unwrap();
+            rows.into_iter()
+                .map(|row| row.body_html)
+                .collect::<Vec<_>>()
+        };
+        assert!(show(live("1", "ada", "early", false)).is_empty());
+        app.update(cx, |state, _| {
+            state.personal_socket_caught_up = true;
+            state.directory.me = Some(Person {
+                user_id: "me".into(),
+                display_name: "Me".into(),
+            });
+        });
+        let mut show = |message: chatsvc::LiveMessage| {
+            app.update(cx, |state, cx| state.show_live_message(&message, cx));
+            let rows = store.messages(CHAT, None, 10).unwrap();
+            rows.into_iter()
+                .map(|row| row.body_html)
+                .collect::<Vec<_>>()
+        };
+        assert!(show(live("2", "me", "own", false)).is_empty());
+        assert!(show(live("3", "ada", "edit of an old one", true)).is_empty());
+        assert_eq!(show(live("4", "ada", "hi", false)), ["<p>hi</p>"]);
+        assert_eq!(show(live("4", "ada", "hi!", true)), ["<p>hi!</p>"]);
+    }
 
     #[test]
     fn only_events_with_something_to_fetch_start_a_pass() {

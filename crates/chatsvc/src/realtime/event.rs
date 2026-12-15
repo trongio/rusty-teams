@@ -36,6 +36,23 @@ pub struct MessageEvent {
     pub received_at: DateTime<Utc>,
 }
 
+/// A message that the socket brought whole, in the shape the message list has.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiveMessage {
+    pub conversation_id: String,
+    /// An edit, a reaction or a deletion rather than a new message.
+    pub update: bool,
+    pub native: serde_json::Value,
+}
+
+/// Without the message: debug output can end up in a log.
+impl std::fmt::Debug for LiveMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("LiveMessage");
+        debug.field("update", &self.update).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypingEvent {
     pub conversation_id: String,
@@ -76,6 +93,8 @@ pub struct TrouterEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealtimeEvent {
     Message(MessageEvent),
+    /// Personal accounts only, in place of `Message`.
+    LiveMessage(Box<LiveMessage>),
     Typing(TypingEvent),
     Status(StatusEvent),
     Presence(Vec<PresenceUpdate>),
@@ -114,6 +133,8 @@ enum Wire {
         sender_id: Option<String>,
         #[serde(rename = "senderName", default)]
         sender_name: Option<String>,
+        #[serde(default)]
+        message: Option<serde_json::Value>,
     },
     Status {
         kind: StatusKind,
@@ -144,6 +165,7 @@ pub fn decode_payload(payload: &str) -> Result<RealtimeEvent> {
             typing,
             sender_id,
             sender_name,
+            message,
         } => {
             let received_at = DateTime::from_timestamp_millis(received_at)
                 .ok_or_else(|| Error::Decode("receivedAt out of range".into()))?;
@@ -161,6 +183,13 @@ pub fn decode_payload(payload: &str) -> Result<RealtimeEvent> {
                 )
             {
                 return Ok(RealtimeEvent::Typing(event));
+            }
+            if let (Some(native), Some(conversation_id)) = (message, &conversation_id) {
+                return Ok(RealtimeEvent::LiveMessage(Box::new(LiveMessage {
+                    conversation_id: conversation_id.clone(),
+                    update: event_kind == EventKind::MessageUpdate,
+                    native,
+                })));
             }
             Ok(RealtimeEvent::Message(MessageEvent {
                 resource_type: bounded(resource_type),

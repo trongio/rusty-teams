@@ -32,6 +32,9 @@ const WORK_MESSAGE_REGISTRATION: &str =
 /// sends it no message events (seen live).
 const PERSONAL_MESSAGE_REGISTRATION: &str =
     "{appId: 'TeamsCDLWebWorker', templateKey: 'TeamsCDLWebWorker_2.7'}";
+/// A personal message event carries the whole message, so it shows before the sync fetches it.
+const WITHOUT_MESSAGES: &str = "const WITH_MESSAGES = false;";
+const WITH_MESSAGES: &str = "const WITH_MESSAGES = true;";
 const NO_PRODUCT_CONTEXT: &str = "const PRODUCT_CONTEXT = null;";
 const PERSONAL_PRODUCT_CONTEXT: &str = "const PRODUCT_CONTEXT = 'TFL';";
 const WORK_UA: &str = "ua: 'TeamsCDL'";
@@ -86,7 +89,9 @@ impl PageScript {
                     .replace(NO_RING_CONTEXT, PERSONAL_RING_CONTEXT)
                     .replace(PERSONAL_RINGS_OFF, "const PERSONAL_RINGS = true;")
             } else {
-                worker_source.replace(NO_PRODUCT_CONTEXT, PERSONAL_PRODUCT_CONTEXT)
+                worker_source
+                    .replace(NO_PRODUCT_CONTEXT, PERSONAL_PRODUCT_CONTEXT)
+                    .replace(WITHOUT_MESSAGES, WITH_MESSAGES)
             };
         }
         PageScript {
@@ -560,6 +565,7 @@ mod tests {
             PERSONAL_RINGS_OFF,
             PERSONAL_MESSAGE_REGISTRATION,
             PERSONAL_PRODUCT_CONTEXT,
+            WITH_MESSAGES,
             PERSONAL_UI_VERSION,
             WORK_PLATFORM,
         ] {

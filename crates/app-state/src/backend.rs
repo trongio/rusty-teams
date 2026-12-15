@@ -875,6 +875,7 @@ async fn realtime_loop(
                                 tokio::spawn(async move { engine.refresh_own_status().await });
                             }
                         }
+                        RealtimeEvent::LiveMessage(_) => {}
                         RealtimeEvent::Endpoint(endpoint) => {
                             let _ = link.send(LinkSignal::Endpoint(endpoint.endpoint_id.clone()));
                             let engine = engine.clone();

@@ -22,6 +22,7 @@
   const RINGABLE = false;
   const PERSONAL_RINGS = false;
   const PRODUCT_CONTEXT = null;
+  const WITH_MESSAGES = false;
   const CALLBACK_PREFIX = 'callAgent/';
   const CALLBACK_REPLY_TIMEOUT_MS = 5000;
 
@@ -137,6 +138,7 @@
       channel: 'event', resourceType, eventKind, receivedAt,
       conversationId: resource ? conversationOf(resource) || null : null,
       messageId: messageLike && resource.id ? String(resource.id) : null,
+      ...(WITH_MESSAGES && messageLike ? {message: resource} : {}),
       ...(eventKind === 'typing' ? typingDetails(resource) : {}),
     });
   };

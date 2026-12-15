@@ -45,6 +45,7 @@ fn describe(event: &RealtimeEvent) -> String {
                 .map(mask_conversation_id)
                 .unwrap_or_else(|| "-".into()),
         ),
+        RealtimeEvent::LiveMessage(_) => "# live message".to_owned(),
         RealtimeEvent::Typing(typing) => format!(
             "{} typing {} conv={}",
             typing
