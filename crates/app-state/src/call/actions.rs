@@ -1418,8 +1418,15 @@ impl AppState {
 impl AppState {
     pub fn on_engine_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
         match event {
-            EngineEvent::Incoming(ring) => self.push_ring(ring, false, cx),
+            EngineEvent::Incoming(ring) => {
+                crate::diagnostics::record("calls: ringing");
+                self.push_ring(ring, false, cx);
+            }
+            EngineEvent::RingNote(note) => {
+                crate::diagnostics::record(format!("calls: {note}"));
+            }
             EngineEvent::RingEnded { ring_id, kind, .. } => {
+                crate::diagnostics::record(format!("calls: ring ended, {kind:?}"));
                 self.signal_ring(ring_id, RingSignal::Remote(kind), cx);
             }
             EngineEvent::CallbackSocket(status) => crate::diagnostics::record(format!(

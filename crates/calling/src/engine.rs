@@ -142,6 +142,8 @@ pub enum EngineEvent {
         kind: EndKind,
         answered_by: Option<String>,
     },
+    /// What became of a ring before the app could show it, for the diagnostics log.
+    RingNote(String),
     /// The calling Trouter socket changed state, with the reason it gave, for the diagnostics
     /// log: a dead callback socket leaves a join on "Joining" (#363).
     CallbackSocket(StatusEvent),
@@ -561,8 +563,18 @@ impl CallEngine {
         if !self.inner.config.ringable {
             return;
         }
-        let Ok(PushEvent::IncomingCall(notification)) = decode_push(&callback.body) else {
-            return;
+        let notification = match decode_push(&callback.body) {
+            Ok(PushEvent::IncomingCall(notification)) => notification,
+            Ok(PushEvent::Other(event)) => {
+                self.inner
+                    .emit(EngineEvent::RingNote(format!("push {event} is no ring")));
+                return;
+            }
+            Err(error) => {
+                self.inner
+                    .emit(EngineEvent::RingNote(format!("push not read: {error}")));
+                return;
+            }
         };
         let notification = *notification;
         if self.inner.already_seen(&notification) {
@@ -625,6 +637,7 @@ async fn ring_task(
         Ok(attached) => attached,
         Err(error) => {
             timeline.record("attach failed", error.to_string());
+            inner.emit(EngineEvent::RingNote(format!("attach failed: {error}")));
             cleanup(&inner);
             return;
         }

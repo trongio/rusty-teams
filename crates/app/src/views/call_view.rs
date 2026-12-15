@@ -297,6 +297,12 @@ fn name_plate(size: TileSize, name: &str) -> Div {
         .child(name.to_owned())
 }
 
+/// A phone held upright sends a tall picture. Filling a wide tile with it would cut off most of it.
+fn shows_whole(picture: (i32, i32), tile: TileSize) -> bool {
+    let (width, height) = picture;
+    height > width && tile.width > tile.height
+}
+
 fn video_tile(
     size: TileSize,
     image: Arc<RenderImage>,
@@ -305,6 +311,8 @@ fn video_tile(
     muted: bool,
     extras: &TileExtras,
 ) -> Div {
+    let picture = image.size(0);
+    let fitted = extras.fitted || shows_whole((picture.width.0, picture.height.0), size);
     div()
         .relative()
         .w(px(size.width))
@@ -312,7 +320,7 @@ fn video_tile(
         .flex_none()
         .overflow_hidden()
         .rounded(px(TILE_RADIUS))
-        .when(extras.fitted, |tile| tile.bg(theme::row_hover()))
+        .when(fitted, |tile| tile.bg(theme::row_hover()))
         .border_2()
         .border_color(if speaking {
             theme::green()
@@ -322,7 +330,7 @@ fn video_tile(
         .child(
             img(ImageSource::Render(image))
                 .size_full()
-                .object_fit(if extras.fitted {
+                .object_fit(if fitted {
                     ObjectFit::Contain
                 } else {
                     ObjectFit::Cover
@@ -1869,8 +1877,21 @@ mod tests {
 
     use super::{
         TileSize, mic_processing_items, music_mode_item, name_plate_metrics, share_switch_items,
+        shows_whole,
     };
     use crate::app_state::{AppState, Mode};
+
+    #[test]
+    fn only_a_tall_picture_in_a_wide_tile_is_shown_whole() {
+        let tile = |width, height| TileSize {
+            width,
+            height,
+            avatar: 64.,
+        };
+        assert!(shows_whole((360, 640), tile(800., 450.)));
+        assert!(!shows_whole((640, 360), tile(800., 450.)));
+        assert!(!shows_whole((360, 640), tile(300., 500.)));
+    }
 
     /// The share menu's switches toggle in place: the menu stays open so the
     /// user can set several options before picking what to share.
