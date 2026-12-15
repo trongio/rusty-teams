@@ -291,8 +291,17 @@ try {
   };
 
   if (args.authMode === "graph") {
+    const hasBody = args.body !== null && args.body !== undefined;
     const get = (token) =>
-      fetch(args.url, { headers: { ...(args.headers || {}), Authorization: "Bearer " + token } });
+      fetch(args.url, {
+        method: args.method || "GET",
+        headers: {
+          ...(hasBody ? { "Content-Type": "application/json" } : {}),
+          ...(args.headers || {}),
+          Authorization: "Bearer " + token,
+        },
+        ...(hasBody ? { body: JSON.stringify(args.body) } : {}),
+      });
     let graph = await acquireGraph(false);
     if (graph.error) return graph.error;
     let response = await get(graph.token);

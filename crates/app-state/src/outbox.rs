@@ -257,16 +257,10 @@ async fn resend_record(engine: &Arc<Engine>, record: OutboxRecord) {
     };
 }
 
-/// Files have no personal upload yet, so they are refused instead of being left out silently.
-fn ensure_personal_sendable(target: OutboxTarget, outgoing: &Outgoing) -> teams_core::Result<()> {
+fn ensure_personal_sendable(target: OutboxTarget) -> teams_core::Result<()> {
     if !matches!(target, OutboxTarget::Flat) {
         return Err(teams_core::Error::Unsupported(
             "personal Teams Free only sends chat messages and quote replies",
-        ));
-    }
-    if !outgoing.files.is_empty() {
-        return Err(teams_core::Error::Unsupported(
-            "sending files with a personal account",
         ));
     }
     Ok(())
@@ -345,14 +339,14 @@ fn personal_message_properties(store: &Store, record: &OutboxRecord, outgoing: &
             .map_or_else(|| "[]".to_owned(), LinkPreview::links_json),
         "mentions": "[]",
         "onbehalfof": null,
-        "files": "[]",
+        "files": crate::personal_upload::files_property(&outgoing.extras().files).to_string(),
         "qtdMsgs": Value::Array(quoted).to_string(),
         "formatVariant": "TEAMS",
     })
 }
 
 /// Sends through the personal page-fetch session (ADR 0031): plain chat messages and
-/// quote replies with inline images on `teams.live.com`, with no channels, banners or files.
+/// quote replies with inline images and files on `teams.live.com`, with no channels or banners.
 async fn personal_attempt(
     session: &session::Session,
     messages: &chatsvc::personal::PersonalMessages,
@@ -361,7 +355,7 @@ async fn personal_attempt(
     outgoing: &Outgoing,
     display_name: &str,
 ) -> teams_core::Result<Delivered> {
-    ensure_personal_sendable(record.target, outgoing)?;
+    ensure_personal_sendable(record.target)?;
     let body = personal_body_html(session, &record.conversation_id, outgoing).await?;
     let html = with_personal_quote(store, record, outgoing, body);
     let properties = personal_message_properties(store, record, outgoing);
@@ -389,7 +383,7 @@ pub async fn deliver_personal(
     target: OutboxTarget,
     outgoing: &Outgoing,
 ) -> teams_core::Result<Delivered> {
-    ensure_personal_sendable(target, outgoing)?;
+    ensure_personal_sendable(target)?;
     let display_name = {
         let name = my_display_name(store);
         if name.is_empty() {

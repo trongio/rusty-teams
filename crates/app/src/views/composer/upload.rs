@@ -9,7 +9,7 @@ use super::UploadHandle;
 
 use super::super::attachment_tray::{
     Destination, DoneFile, JobKind, LoadedFile, MAX_ATTACHMENTS, PasteAction, UploadJob,
-    UploadResult, discard_uploaded, names_of, paste_action, pasted_image_name,
+    UploadResult, Uploader, discard_uploaded, names_of, paste_action, pasted_image_name,
     prepare_fetched_image, prepare_pasted_image, read_attachment,
 };
 use crate::remote_image::RemoteImage;
@@ -54,7 +54,7 @@ impl Composer {
         self.carry_images_into = Some(conversation_id);
     }
     pub(super) fn discard_uploaded(&self, files: Vec<UploadedFile>, cx: &App) {
-        discard_uploaded(self.app.read(cx).engine.clone(), files);
+        discard_uploaded(Uploader::of(self.app.read(cx)), files);
     }
     pub(super) fn live_image_ids(&self, cx: &App) -> Vec<u64> {
         self.input
@@ -443,12 +443,12 @@ impl Composer {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, uploader) = (state.mode.demo, Uploader::of(state));
         if demo {
             self.simulate_upload(job, cx);
             return;
         }
-        let Some(engine) = engine else {
+        let Some(uploader) = uploader else {
             self.tray.finish_upload(job.id, UploadResult::Failed);
             return;
         };
@@ -461,15 +461,10 @@ impl Composer {
                 let uploaded = match job.kind {
                     JobKind::Upload => {
                         let progress_sender = event_sender.clone();
-                        let uploaded = engine
-                            .upload_attachment_file(
-                                &conversation_id,
-                                &job.name,
-                                &job.bytes,
-                                move |percent| {
-                                    let _ = progress_sender.send(UploadEvent::Progress(percent));
-                                },
-                            )
+                        let uploaded = uploader
+                            .upload(&conversation_id, &job.name, &job.bytes, move |percent| {
+                                let _ = progress_sender.send(UploadEvent::Progress(percent));
+                            })
                             .await;
                         match uploaded {
                             Ok(uploaded) => {
@@ -486,25 +481,10 @@ impl Composer {
                     }
                     JobKind::Share(uploaded) => uploaded,
                 };
-                let Some(reference) = uploaded.reference() else {
+                let Some(reference) = uploader.reference(&uploaded) else {
                     return UploadResult::Failed;
                 };
-                let end = match engine.share_attachment(&conversation_id, &uploaded).await {
-                    Ok(link) => super::super::attachment_tray::ShareEnd::Linked(link),
-                    Err(error) => {
-                        app_base::diagnostics::record(format!(
-                            "attachments: share failed: {error}"
-                        ));
-                        if matches!(
-                            error,
-                            teams_core::Error::Graph(graph::Error::SharingDenied(_))
-                        ) {
-                            super::super::attachment_tray::ShareEnd::Denied
-                        } else {
-                            super::super::attachment_tray::ShareEnd::Failed
-                        }
-                    }
-                };
+                let end = uploader.share(&conversation_id, &uploaded).await;
                 super::super::attachment_tray::result_of_share(uploaded, reference, end)
             }
             .await;

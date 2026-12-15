@@ -60,6 +60,8 @@ impl PersonalOperation {
                 | Self::Presence
                 | Self::RealtimeConnect
                 | Self::UploadChatMedia
+                | Self::UploadDocument
+                | Self::CallSignalling
         )
     }
 }
@@ -144,9 +146,9 @@ mod tests {
     fn unresearched_ops_stay_blocked() {
         let protocol = PersonalProtocol::new();
         assert_eq!(
-            protocol.ensure_researched(PersonalOperation::CallSignalling),
+            protocol.ensure_researched(PersonalOperation::CreateMeeting),
             Err(PersonalError::NotResearched(
-                PersonalOperation::CallSignalling
+                PersonalOperation::CreateMeeting
             ))
         );
     }

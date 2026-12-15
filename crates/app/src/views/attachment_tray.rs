@@ -655,14 +655,89 @@ pub fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-pub fn discard_uploaded(engine: Option<Arc<crate::backend::Engine>>, files: Vec<UploadedFile>) {
-    let Some(engine) = engine else {
+/// Where attached files go: the work account's Graph engine or a personal account's OneDrive.
+#[derive(Clone)]
+pub enum Uploader {
+    Work(Arc<crate::backend::Engine>),
+    Personal(session::Session),
+}
+
+impl Uploader {
+    pub fn of(state: &crate::app_state::AppState) -> Option<Uploader> {
+        match (&state.engine, &state.personal_session) {
+            (Some(engine), _) => Some(Uploader::Work(engine.clone())),
+            (None, Some(session)) => Some(Uploader::Personal(session.clone())),
+            (None, None) => None,
+        }
+    }
+
+    pub async fn upload(
+        &self,
+        conversation_id: &str,
+        name: &str,
+        bytes: &[u8],
+        progress: impl Fn(u8) + Send + Sync,
+    ) -> Result<UploadedFile, String> {
+        match self {
+            Uploader::Work(engine) => engine
+                .upload_attachment_file(conversation_id, name, bytes, progress)
+                .await
+                .map_err(|error| error.to_string()),
+            Uploader::Personal(session) => {
+                state::personal_upload::upload(session, name, bytes, progress).await
+            }
+        }
+    }
+
+    pub fn reference(&self, file: &UploadedFile) -> Option<FileReference> {
+        match self {
+            Uploader::Work(_) => file.reference(),
+            Uploader::Personal(_) => Some(state::personal_upload::reference(file)),
+        }
+    }
+
+    pub(crate) async fn share(&self, conversation_id: &str, file: &UploadedFile) -> ShareEnd {
+        let (error, denied) = match self {
+            Uploader::Work(engine) => match engine.share_attachment(conversation_id, file).await {
+                Ok(link) => return ShareEnd::Linked(link),
+                Err(error) => {
+                    let denied = matches!(
+                        error,
+                        teams_core::Error::Graph(graph::Error::SharingDenied(_))
+                    );
+                    (error.to_string(), denied)
+                }
+            },
+            Uploader::Personal(session) => {
+                match state::personal_upload::share(session, file).await {
+                    Ok(link) => return ShareEnd::Linked(Some(link)),
+                    Err(error) => (error, false),
+                }
+            }
+        };
+        app_base::diagnostics::record(format!("attachments: share failed: {error}"));
+        match denied {
+            true => ShareEnd::Denied,
+            false => ShareEnd::Failed,
+        }
+    }
+}
+
+pub fn discard_uploaded(uploader: Option<Uploader>, files: Vec<UploadedFile>) {
+    let Some(uploader) = uploader else {
         return;
     };
     for file in files {
-        let engine = engine.clone();
+        let uploader = uploader.clone();
         drop(crate::runtime::spawn(async move {
-            let _ = engine.discard_attachment(&file).await;
+            match uploader {
+                Uploader::Work(engine) => {
+                    let _ = engine.discard_attachment(&file).await;
+                }
+                Uploader::Personal(session) => {
+                    state::personal_upload::discard(&session, &file).await;
+                }
+            }
         }));
     }
 }

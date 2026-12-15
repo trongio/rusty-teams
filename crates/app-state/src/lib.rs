@@ -56,6 +56,7 @@ pub mod people;
 pub mod personal_actions;
 pub mod personal_files;
 mod personal_sync;
+pub mod personal_upload;
 pub mod post_follow;
 pub mod presence_follow;
 pub mod profile_model;

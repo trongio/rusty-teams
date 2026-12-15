@@ -13,6 +13,7 @@ mod profile;
 mod tabs;
 mod target;
 mod urls;
+pub use urls::CHAT_FILES_FOLDER;
 mod writes;
 
 pub use client::{BATCH_SIZE, Graph, MESSAGE_PAGE_SIZE};
@@ -21,7 +22,7 @@ pub use error::{Error, Result};
 pub use files::{
     DOWNLOAD_CHUNK_BYTES, DriveFolder, Recipient, SharedFile, UPLOAD_CHUNK_BYTES,
     UploadDestination, UploadedFile, chunk_range_at, chunk_ranges, download_ranges, etag_guid,
-    next_expected_start, percent_done, share_id, shared_file,
+    next_expected_start, numbered_name, percent_done, share_id, shared_file,
 };
 pub use library::DriveEntry;
 pub use mailbox::{MailboxWorkingHours, parse_working_hours, working_hours_body};

@@ -8,6 +8,7 @@ pub mod calendar;
 pub mod calling;
 pub mod chat;
 mod cookie_fetch;
+mod drive;
 pub mod hosts;
 pub mod media;
 pub mod people;
@@ -22,6 +23,7 @@ pub use chat::{
     set_reaction, sync_token_from_updates, undelete_message, unset_reaction,
 };
 pub use cookie_fetch::PersonalCookieTransport;
+pub use drive::drive_request;
 pub use hosts::{
     CHATSVC_CONVERSATIONS, CHATSVC_THREADS, CSA_UPDATES, CSA_UPDATES_BASE, NOTES_CONVERSATION_ID,
     PEOPLE_SEARCH_USERS, PERSONAL_ORIGIN, conversation_properties_url, conversations_backward_url,
