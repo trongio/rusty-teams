@@ -379,9 +379,10 @@ fn message_block(
         .child(layout)
         .when_some(menu, |block, menu| {
             block.child(placed_toolbar(
-                message_toolbar(menu, cx),
+                message_toolbar(menu, false, cx),
                 timeline.clone(),
                 TOOLBAR_RIGHT_INSET,
+                None,
             ))
         })
         .when_some(scheduled_menu, |block, menu| {
@@ -389,6 +390,7 @@ fn message_block(
                 scheduled_toolbar(menu),
                 timeline.clone(),
                 TOOLBAR_RIGHT_INSET,
+                None,
             ))
         })
 }

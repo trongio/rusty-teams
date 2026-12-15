@@ -8,6 +8,7 @@ use gpui_kit::component::{
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -478,7 +479,26 @@ fn delegate_button(menu: &MessageMenu, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-pub fn message_toolbar(menu: MessageMenu, cx: &App) -> AnyElement {
+const BAR_GAP: f32 = 1.;
+const BAR_DIVIDER: f32 = 1.;
+const BAR_DIVIDER_MARGIN: f32 = 4.;
+/// Keeps the bar off the bubble while its hover area still touches it.
+const BESIDE_PADDING: f32 = 4.;
+
+/// Width of [`message_toolbar`] with its hover area, when it sits beside a bubble.
+pub fn toolbar_width(menu: &MessageMenu) -> f32 {
+    // The picker, copy and more are always there.
+    let buttons = menu.quick.len()
+        + 3
+        + usize::from(menu.reply.is_some())
+        + usize::from(!menu.delegate.is_empty());
+    // One gap less than children, and the divider is a child too.
+    buttons as f32 * (BAR_BUTTON + BAR_GAP)
+        + BAR_DIVIDER
+        + 2. * (BAR_DIVIDER_MARGIN + BAR_PADDING + BESIDE_PADDING)
+}
+
+pub fn message_toolbar(menu: MessageMenu, beside: bool, cx: &App) -> AnyElement {
     let hover = menu.hover.clone();
     let mut children: Vec<AnyElement> = menu
         .quick
@@ -489,9 +509,9 @@ pub fn message_toolbar(menu: MessageMenu, cx: &App) -> AnyElement {
     children.push(picker_button(&menu, cx));
     children.push(
         div()
-            .w(px(1.))
+            .w(px(BAR_DIVIDER))
             .h_full()
-            .mx(px(4.))
+            .mx(px(BAR_DIVIDER_MARGIN))
             .flex_none()
             .bg(theme::popup_hover())
             .into_any_element(),
@@ -507,6 +527,17 @@ pub fn message_toolbar(menu: MessageMenu, cx: &App) -> AnyElement {
                 .into_any_element(),
         );
     }
+    let copy = menu.copy.clone();
+    children.push(
+        bar_button(element_id("toolbar-copy", &menu.key))
+            .child(icon(IconName::Copy, BAR_ICON, theme::text_soft()))
+            .tooltip(|window, cx| Tooltip::new(tr("message_menu.copy_text")).build(window, cx))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                copy(window, cx);
+            })
+            .into_any_element(),
+    );
     if !menu.delegate.is_empty() {
         children.push(delegate_button(&menu, cx));
     }
@@ -514,7 +545,7 @@ pub fn message_toolbar(menu: MessageMenu, cx: &App) -> AnyElement {
     let bar = h_flex()
         .h(px(TOOLBAR_HEIGHT))
         .px(px(BAR_PADDING))
-        .gap(px(1.))
+        .gap(px(BAR_GAP))
         .items_center()
         .rounded(px(10.))
         .flyout_surface()
@@ -522,5 +553,7 @@ pub fn message_toolbar(menu: MessageMenu, cx: &App) -> AnyElement {
             GlobalState::suppress_text_selection(cx)
         })
         .children(children);
-    toolbar_slot(element_id("message-toolbar", &menu.key), hover, bar).into_any_element()
+    toolbar_slot(element_id("message-toolbar", &menu.key), hover, bar)
+        .when(beside, |slot| slot.px(px(BESIDE_PADDING)))
+        .into_any_element()
 }

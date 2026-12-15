@@ -62,13 +62,49 @@ fn toolbar_offset(anchor: Bounds<Pixels>, viewport: Option<Bounds<Pixels>>) -> P
     }
 }
 
+/// The bar next to a bubble, so it covers no other message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Beside {
+    /// Width of the bar's hover slot.
+    pub width: f32,
+    /// Own bubbles sit on the right, so their free side is the left one.
+    pub left_first: bool,
+}
+
+/// Where the bar moves from its place above the bubble, or `None` when neither side has room.
+fn beside_offset(
+    beside: Beside,
+    anchor: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+) -> Option<Point<Pixels>> {
+    let width = px(beside.width);
+    let left = (anchor.left() - width >= viewport.left()).then(|| -anchor.size.width);
+    let right = (anchor.right() + width <= viewport.right()).then_some(width);
+    let x = if beside.left_first {
+        left.or(right)
+    } else {
+        right.or(left)
+    }?;
+    let slot = px(SLOT_HEIGHT);
+    // Centred on a one-line bubble, at the top of a taller one.
+    let wanted = if anchor.size.height <= slot * 2. {
+        anchor.top() + (anchor.size.height - slot) / 2.
+    } else {
+        anchor.top() - px(TOOLBAR_GAP)
+    };
+    let top = wanted.min(viewport.bottom() - slot).max(viewport.top());
+    Some(point(x, top - (anchor.top() - slot)))
+}
+
 pub fn placed_toolbar(
     toolbar: impl IntoElement,
     timeline: TimelineBounds,
     right_inset: f32,
+    beside: Option<Beside>,
 ) -> impl IntoElement {
     PlacedToolbar {
         timeline,
+        beside,
         overlay: div()
             .absolute()
             .top_0()
@@ -87,6 +123,7 @@ pub fn placed_toolbar(
 
 struct PlacedToolbar {
     timeline: TimelineBounds,
+    beside: Option<Beside>,
     overlay: AnyElement,
 }
 
@@ -121,7 +158,12 @@ impl Element for PlacedToolbar {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let offset = point(px(0.), toolbar_offset(bounds, self.timeline.get()));
+        let timeline = self.timeline.get();
+        let offset = self
+            .beside
+            .zip(timeline)
+            .and_then(|(beside, viewport)| beside_offset(beside, bounds, viewport))
+            .unwrap_or_else(|| point(px(0.), toolbar_offset(bounds, timeline)));
         window.with_element_offset(offset, |window| self.overlay.prepaint(window, cx));
     }
 
@@ -149,7 +191,9 @@ impl IntoElement for PlacedToolbar {
 
 #[cfg(test)]
 mod tests {
-    use super::{SLOT_HEIGHT, TOOLBAR_GAP, ToolbarSide, toolbar_offset, toolbar_side};
+    use super::{
+        Beside, SLOT_HEIGHT, TOOLBAR_GAP, ToolbarSide, beside_offset, toolbar_offset, toolbar_side,
+    };
     use gpui_kit::{Bounds, point, px, size};
 
     fn span(top: f32, bottom: f32) -> Bounds<gpui_kit::Pixels> {
@@ -185,6 +229,39 @@ mod tests {
         assert_eq!(toolbar_side(message, viewport), ToolbarSide::ViewportTop);
         let bar_top = message.top() - px(SLOT_HEIGHT) + toolbar_offset(message, Some(viewport));
         assert_eq!(bar_top, viewport.top());
+    }
+
+    /// Edges of the bar's slot for a bubble between `left` and `right`, in a 600 px timeline.
+    fn slot_beside(left_first: bool, left: f32, right: f32, top: f32) -> Option<(f32, f32, f32)> {
+        const WIDTH: f32 = 200.;
+        let viewport = Bounds::new(point(px(0.), px(100.)), size(px(600.), px(500.)));
+        let bubble = Bounds::new(point(px(left), px(top)), size(px(right - left), px(36.)));
+        let beside = Beside {
+            width: WIDTH,
+            left_first,
+        };
+        let offset = beside_offset(beside, bubble, viewport)?;
+        let slot_right = f32::from(bubble.right() + offset.x);
+        let slot_top = f32::from(bubble.top() - px(SLOT_HEIGHT) + offset.y);
+        Some((slot_right - WIDTH, slot_right, slot_top))
+    }
+
+    #[test]
+    fn sits_on_the_free_side_of_the_bubble() {
+        let top = 300. + (36. - SLOT_HEIGHT) / 2.;
+        assert_eq!(slot_beside(true, 400., 600., 300.), Some((200., 400., top)));
+        assert_eq!(slot_beside(false, 0., 250., 300.), Some((250., 450., top)));
+        // No room on the preferred side: the other one.
+        assert_eq!(slot_beside(true, 100., 300., 300.), Some((300., 500., top)));
+        // A bubble too wide for either side keeps the bar above or below it.
+        assert_eq!(slot_beside(true, 150., 600., 300.), None);
+    }
+
+    #[test]
+    fn a_bar_beside_a_bubble_stays_inside_the_viewport() {
+        assert_eq!(slot_beside(true, 400., 600., 80.).unwrap().2, 100.);
+        let bottom = slot_beside(true, 400., 600., 590.).unwrap().2 + SLOT_HEIGHT;
+        assert_eq!(bottom, 600.);
     }
 
     #[test]

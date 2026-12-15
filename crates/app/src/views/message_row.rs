@@ -14,14 +14,14 @@ use super::avatar::{bot_avatar, person_avatar, with_presence};
 use super::call_card::{CallActions, call_card_row};
 use super::jumbo_emoji::jumbo_row;
 use super::link_preview::{link_preview_card, meeting_join_chip};
-use super::message_actions::{MessageMenu, ReactionAdder, message_toolbar};
+use super::message_actions::{MessageMenu, ReactionAdder, message_toolbar, toolbar_width};
 use super::message_appear::{AppearKind, appear};
 use super::profile_card::opens_profile;
 use super::reaction_picker::PickHandler;
 use super::reaction_pills::{ReactionControls, reaction_pills};
 use super::reaction_proposal_pill::{ReactionPill, reaction_pill};
 use super::scheduled_toolbar::{ScheduledMenu, scheduled_toolbar};
-use super::toolbar_placement::{HoverChange, TimelineBounds, placed_toolbar};
+use super::toolbar_placement::{Beside, HoverChange, TimelineBounds, placed_toolbar};
 use super::translation_line::{TranslationActions, translation_line};
 use super::widgets::{icon, symbol};
 use crate::agents::{AgentRun, run_chip};
@@ -556,10 +556,15 @@ fn bubble(
         );
     }
     if let Some(menu) = extras.menu {
+        let beside = Beside {
+            width: toolbar_width(&menu),
+            left_first: own,
+        };
         element = element.child(placed_toolbar(
-            message_toolbar(menu, cx),
+            message_toolbar(menu, true, cx),
             extras.timeline.clone(),
             TOOLBAR_RIGHT_INSET,
+            Some(beside),
         ));
     }
     if let Some(menu) = extras.scheduled_menu {
@@ -567,6 +572,7 @@ fn bubble(
             scheduled_toolbar(menu),
             extras.timeline.clone(),
             TOOLBAR_RIGHT_INSET,
+            None,
         ));
     }
     element
