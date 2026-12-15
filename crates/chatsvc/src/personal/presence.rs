@@ -7,8 +7,10 @@
 //! The enterprise host `presence.teams.microsoft.com` answers 401 for the consumer token, so
 //! personal presence must stay on this host.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde_json::{Value, json};
-use session::{Method, Request};
+use session::{ApiResponse, Method, Request};
 
 use super::cookie_fetch::PersonalCookieTransport;
 use super::protocol::{PersonalOperation, PersonalProtocol};
@@ -17,6 +19,16 @@ use crate::messages::{MessageTransport, ensure_success};
 use crate::presence::{MAX_PRESENCE_IDS, UserPresence};
 
 pub const PERSONAL_PRESENCE_URL: &str = "https://presence.teams.live.com/v1/presence/getpresence/";
+/// The global host redirects an account to its region, and a browser refuses that redirect for a
+/// request with these headers (`PreflightMissingAllowOriginHeader`). The region is then asked directly.
+const PRESENCE_URLS: [&str; 4] = [
+    PERSONAL_PRESENCE_URL,
+    "https://noam.presence.teams.live.com/v1/presence/getpresence/",
+    "https://emea.presence.teams.live.com/v1/presence/getpresence/",
+    "https://apac.presence.teams.live.com/v1/presence/getpresence/",
+];
+/// Index of the host that answered last, tried first the next time.
+static ANSWERING_HOST: AtomicUsize = AtomicUsize::new(0);
 /// The consumer web client sends this; the service answers 400 with
 /// «Consumer client type header must not be empty» when it is missing.
 pub const CONSUMER_CLIENT_TYPE_HEADER: &str = "x-ms-client-consumer-type";
@@ -57,11 +69,37 @@ pub async fn presences(
     let mris: Vec<String> = user_ids.iter().map(|id| mri_for_user_id(id)).collect();
     let mut found = Vec::new();
     for chunk in mris.chunks(MAX_PRESENCE_IDS) {
-        let answer = transport.send(getpresence_request(chunk)).await?;
+        let answer = ask_presence(transport, chunk).await?;
         ensure_success(&answer)?;
         found.extend(parse_presences(&answer.body));
     }
     Ok(found)
+}
+
+/// Asks the host that answered last, then the others while the browser blocks the request
+/// (status 0). Any real answer, also an error, ends the search.
+async fn ask_presence<T: MessageTransport>(
+    transport: &T,
+    mris: &[String],
+) -> ChatResult<ApiResponse> {
+    let first = ANSWERING_HOST.load(Ordering::Relaxed);
+    let mut blocked = None;
+    for step in 0..PRESENCE_URLS.len() {
+        let index = (first + step) % PRESENCE_URLS.len();
+        let request = Request {
+            url: PRESENCE_URLS[index].to_owned(),
+            ..getpresence_request(mris)
+        };
+        let answer = transport.send(request).await?;
+        if answer.status != 0 {
+            if answer.is_success() {
+                ANSWERING_HOST.store(index, Ordering::Relaxed);
+            }
+            return Ok(answer);
+        }
+        blocked.get_or_insert(answer);
+    }
+    Ok(blocked.expect("at least one host was asked"))
 }
 
 pub fn parse_presences(body: &Value) -> Vec<UserPresence> {
@@ -99,6 +137,34 @@ pub fn parse_presences(body: &Value) -> Vec<UserPresence> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the host with this name reaches a server, as for an account of that region.
+    struct Region(&'static str);
+
+    impl MessageTransport for Region {
+        async fn send(&self, request: Request) -> ChatResult<ApiResponse> {
+            let reached = request.url.contains(self.0);
+            Ok(ApiResponse {
+                status: if reached { 200 } else { 0 },
+                retry_after: None,
+                body: json!([]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_redirect_falls_back_to_the_accounts_region() {
+        for region in ["//noam.", "//apac.", "//emea."] {
+            let answer = ask_presence(&Region(region), &["8:live:a".to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(answer.status, 200, "{region}");
+        }
+        let nowhere = ask_presence(&Region("//nowhere."), &["8:live:a".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(nowhere.status, 0);
+    }
 
     #[test]
     fn getpresence_request_carries_consumer_header_and_mris() {
