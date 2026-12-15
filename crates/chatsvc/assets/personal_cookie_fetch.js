@@ -91,9 +91,10 @@ try {
     if (!cache.acquiring) {
       const acquiring = fetchSkype();
       cache.acquiring = acquiring;
-      acquiring.finally(() => {
+      const done = () => {
         if (cache.acquiring === acquiring) cache.acquiring = null;
-      });
+      };
+      acquiring.then(done, done);
     }
     return cache.acquiring;
   };
