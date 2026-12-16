@@ -139,7 +139,7 @@ fn personal_sign_in_text(banner: &mut BannerText, sign_in: &session::PersonalSig
             banner.action = Some(tr("auth.banner.device_code_action"));
         }
         session::PersonalSignIn::Stopped => {
-            banner.text = tr("auth.banner.device_code_expired");
+            banner.text = tr("auth.banner.device_code_stopped");
             banner.action = Some(tr("auth.sign_in"));
         }
         _ => {
@@ -235,7 +235,11 @@ impl AppState {
                 offline.then_some(BannerKind::Offline)
             }
         } else {
-            banner_kind(&self.connection, self.live, &self.browser_sign_in)
+            // A sync pass that ends later must not cover the code with its own state.
+            match self.personal_sign_in_waits() {
+                true => Some(BannerKind::SignIn),
+                false => banner_kind(&self.connection, self.live, &self.browser_sign_in),
+            }
         };
         let before = self.connection_banner.visible();
         let recheck = self.connection_banner.update(wanted, Instant::now());

@@ -727,7 +727,7 @@ auth:
     sign_in_page: "Strona logowania: %{host}"
     device_code: "Wymagane logowanie. Wpisz kod %{code} na stronie %{page}"
     device_code_action: "Skopiuj kod i otwórz stronę"
-    device_code_expired: "Kod logowania nie jest już ważny"
+    device_code_stopped: "Logowanie zatrzymane. Wybierz Zaloguj się, aby otrzymać nowy kod"
   email_prompt:
     title: Zaloguj się do Teams
     hint: Podaj adres e-mail, aby aplikacja odróżniła konto służbowe lub szkolne od osobistego.

@@ -721,7 +721,7 @@ auth:
     sign_in_page: "Página de login: %{host}"
     device_code: "É necessário entrar. Digite o código %{code} em %{page}"
     device_code_action: "Copiar código e abrir página"
-    device_code_expired: "O código de login não é mais válido"
+    device_code_stopped: "Login interrompido. Escolha Entrar para receber um novo código"
   email_prompt:
     title: Entrar no Teams
     hint: Digite seu e-mail para que o app diferencie uma conta corporativa ou de estudante de uma conta pessoal.

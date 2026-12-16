@@ -81,7 +81,7 @@ pub fn skype_fetch_args(request: &Request) -> Value {
     })
 }
 
-pub fn skype_fetch_answer(answer: Value) -> ApiResponse {
+pub fn skype_fetch_answer(mut answer: Value) -> ApiResponse {
     ApiResponse {
         status: answer
             .get("status")
@@ -92,7 +92,8 @@ pub fn skype_fetch_answer(answer: Value) -> ApiResponse {
             .get("retryAfter")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        body: answer.get("body").cloned().unwrap_or(Value::Null),
+        // Taken, not copied: it can be a whole file.
+        body: answer.get_mut("body").map(Value::take).unwrap_or_default(),
     }
 }
 

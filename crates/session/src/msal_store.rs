@@ -64,24 +64,6 @@ pub async fn load_refresh_token_async(
     .map_err(|e| e.to_string())?
 }
 
-pub async fn delete_refresh_token_async(account_id: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let _turn = store::keyring_lock();
-        delete_refresh_token(&account_id)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Redact a token value for safe logging: show just the first 8 chars.
-pub fn redact_token(token: &str) -> String {
-    if token.len() <= 8 {
-        "***".to_owned()
-    } else {
-        format!("{}…", &token[..8])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,12 +82,5 @@ mod tests {
         assert_eq!(restored.home_tenant, "tenant-123");
         assert_eq!(restored.client_id, "app-456");
         assert_eq!(restored.issued_at, 1700000000);
-    }
-
-    #[test]
-    fn redact_token_hides_the_secret() {
-        assert_eq!(redact_token("abcdefghijklmnop"), "abcdefgh…");
-        assert_eq!(redact_token("short"), "***");
-        assert_eq!(redact_token(""), "***");
     }
 }

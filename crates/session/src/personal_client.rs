@@ -33,6 +33,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const IMAGE_COOKIE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const FAILURE_WAIT: Duration = Duration::from_secs(5);
+const MAX_OFFLINE_WAIT: Duration = Duration::from_secs(30);
 const UNREACHABLE_WAIT: Duration = Duration::from_secs(2);
 const MAX_FAILURE_WAIT: Duration = Duration::from_secs(300);
 const MAX_REDIRECTS: usize = 4;
@@ -58,15 +59,17 @@ pub enum PersonalSignIn {
     SignedIn,
 }
 
+/// `until` is wall-clock time: `Instant` stands still while Linux sleeps, and a token would look
+/// valid after its time.
 struct Held {
     token: String,
-    until: Instant,
+    until: SystemTime,
 }
 
 struct Skype {
     token: String,
     ams: Option<String>,
-    until: Instant,
+    until: SystemTime,
 }
 
 /// After a refused lookup everyone else gets the same answer until `until`, so many callers never
@@ -83,7 +86,7 @@ pub struct PersonalClient {
     refresh_token: Mutex<Option<String>>,
     tokens: tokio::sync::Mutex<HashMap<&'static str, Held>>,
     skype: tokio::sync::Mutex<Option<Skype>>,
-    image_cookie: tokio::sync::Mutex<Option<Instant>>,
+    image_cookie: tokio::sync::Mutex<Option<SystemTime>>,
     cookies: Mutex<HashMap<String, String>>,
     failures: Mutex<HashMap<&'static str, Failure>>,
     state: watch::Sender<PersonalSignIn>,
@@ -132,12 +135,15 @@ impl PersonalClient {
     /// Keeps the account signed in for the life of the process: reads the saved login, and shows a
     /// code whenever there is none or Microsoft no longer accepts it.
     pub async fn supervise(self: Arc<Self>) {
-        match msal_store::load_refresh_token_async(self.keyring_key.clone()).await {
-            Ok(entry) => {
-                *self.refresh_token.lock().expect("refresh token") =
-                    entry.map(|entry| entry.refresh_token);
+        // A locked keyring is not a missing login: a new sign-in would replace the saved one, so
+        // that takes the user's click.
+        if let Err(error) = self.load_saved().await {
+            eprintln!("personal sign-in: keyring not readable: {error}");
+            self.state.send_replace(PersonalSignIn::Stopped);
+            self.restart.notified().await;
+            if let Err(error) = self.load_saved().await {
+                eprintln!("personal sign-in: keyring still not readable: {error}");
             }
-            Err(error) => eprintln!("personal sign-in: keyring not readable: {error}"),
         }
         let mut state = self.state.subscribe();
         loop {
@@ -156,15 +162,41 @@ impl PersonalClient {
         }
     }
 
+    async fn load_saved(&self) -> Result<(), String> {
+        let entry = msal_store::load_refresh_token_async(self.keyring_key.clone()).await?;
+        if let Some(entry) = entry {
+            *self.refresh_token.lock().expect("refresh token") = Some(entry.refresh_token);
+        }
+        Ok(())
+    }
+
+    /// Another process of this account may have renewed the login since this one read it.
+    async fn load_newer(&self, refused: &str) -> bool {
+        self.load_saved().await.is_ok()
+            && self
+                .refresh_token
+                .lock()
+                .expect("refresh token")
+                .as_deref()
+                .is_some_and(|token| token != refused)
+    }
+
     fn has_refresh_token(&self) -> bool {
         self.refresh_token.lock().expect("refresh token").is_some()
     }
 
     async fn sign_in(&self) -> Result<(), String> {
         let scope = format!("{TEAMS_SCOPE} openid profile offline_access");
-        let (status, code) = self
-            .login("devicecode", &[("client_id", CLIENT_ID), ("scope", &scope)])
-            .await?;
+        let form = [("client_id", CLIENT_ID), ("scope", scope.as_str())];
+        let mut wait = FAILURE_WAIT;
+        let (status, code) = loop {
+            match self.login("devicecode", &form).await {
+                Ok(answer) => break answer,
+                // No connection yet, e.g. right after the computer started.
+                Err(_) => tokio::time::sleep(wait).await,
+            }
+            wait = (wait * 2).min(MAX_OFFLINE_WAIT);
+        };
         let text = |name: &str| code.get(name).and_then(Value::as_str).map(str::to_owned);
         let (Some(device_code), Some(user_code), Some(page)) = (
             text("device_code"),
@@ -203,6 +235,7 @@ impl PersonalClient {
                     .and_then(Value::as_str)
                     .ok_or("the sign-in has no refresh token")?;
                 self.forget_tokens().await;
+                self.keep_access_token(TEAMS_SCOPE, &answer, &mut *self.tokens.lock().await);
                 self.save_refresh_token(refresh_token).await;
                 return Ok(());
             }
@@ -213,6 +246,27 @@ impl PersonalClient {
                 _ => return Err(login_error(status, &answer)),
             }
         }
+    }
+
+    fn keep_access_token(
+        &self,
+        scope: &'static str,
+        answer: &Value,
+        tokens: &mut HashMap<&'static str, Held>,
+    ) -> Option<String> {
+        let token = answer.get("access_token").and_then(Value::as_str)?;
+        let lifetime = answer
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        tokens.insert(
+            scope,
+            Held {
+                token: token.to_owned(),
+                until: expiry(lifetime),
+            },
+        );
+        Some(token.to_owned())
     }
 
     async fn forget_tokens(&self) {
@@ -253,11 +307,17 @@ impl PersonalClient {
             .await
             .map_err(|error| error.without_url().to_string())?;
         let status = response.status().as_u16();
+        let retry_after = retry_after(&response);
         let text = response
             .text()
             .await
             .map_err(|error| error.without_url().to_string())?;
-        Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+        let mut answer = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !answer.is_object() {
+            answer = json!({});
+        }
+        answer["retryAfter"] = json!(retry_after);
+        Ok((status, answer))
     }
 
     fn recent_failure(&self, what: &'static str) -> Option<Value> {
@@ -311,7 +371,7 @@ impl PersonalClient {
         // Held over the request: callers that arrive meanwhile get its token.
         let mut tokens = self.tokens.lock().await;
         if let Some(held) = tokens.get(scope)
-            && Instant::now() < held.until
+            && SystemTime::now() < held.until
             && used != Some(held.token.as_str())
         {
             return Ok(held.token.clone());
@@ -319,60 +379,56 @@ impl PersonalClient {
         if let Some(failure) = self.recent_failure(scope) {
             return Err(failure);
         }
-        let Some(refresh_token) = self.refresh_token.lock().expect("refresh token").clone() else {
-            return Err(refusal(0, "sign-in required"));
-        };
         let scopes = format!("{scope} openid profile offline_access");
-        let form = [
-            ("client_id", CLIENT_ID),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh_token),
-            ("scope", &scopes),
-        ];
-        let (status, answer) = self.login("token", &form).await.map_err(|error| {
-            self.unreachable(scope, refusal(0, &format!("sign-in unreachable: {error}")))
-        })?;
-        let Some(token) = answer
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|_| status == 200)
-        else {
-            let error = login_error(status, &answer);
-            // Only the main scope decides about the sign-in: a service the account may not use
-            // must not sign it out of everything else.
-            if scope == TEAMS_SCOPE
-                && answer.get("error").and_then(Value::as_str) == Some("invalid_grant")
+        loop {
+            let saved = self.refresh_token.lock().expect("refresh token").clone();
+            let Some(refresh_token) = saved else {
+                return Err(refusal(0, "sign-in required"));
+            };
+            let form = [
+                ("client_id", CLIENT_ID),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh_token),
+                ("scope", &scopes),
+            ];
+            let (status, answer) = self.login("token", &form).await.map_err(|error| {
+                self.unreachable(scope, refusal(0, &format!("sign-in unreachable: {error}")))
+            })?;
+            let token = match status {
+                200 => self.keep_access_token(scope, &answer, &mut tokens),
+                _ => None,
+            };
+            let Some(token) = token else {
+                // Only the main scope decides about the sign-in: a service the account may not use
+                // must not sign it out of everything else.
+                if scope == TEAMS_SCOPE
+                    && answer.get("error").and_then(Value::as_str) == Some("invalid_grant")
+                {
+                    if self.load_newer(&refresh_token).await {
+                        continue;
+                    }
+                    *self.refresh_token.lock().expect("refresh token") = None;
+                    self.state.send_replace(PersonalSignIn::Requesting);
+                }
+                let mut refused = refusal(0, &login_error(status, &answer));
+                refused["retryAfter"] = answer["retryAfter"].clone();
+                return Err(self.failed(scope, refused));
+            };
+            self.worked(scope);
+            if let Some(renewed) = answer.get("refresh_token").and_then(Value::as_str)
+                && renewed != refresh_token
             {
-                *self.refresh_token.lock().expect("refresh token") = None;
-                self.state.send_replace(PersonalSignIn::Requesting);
+                self.save_refresh_token(renewed).await;
             }
-            return Err(self.failed(scope, refusal(0, &error)));
-        };
-        self.worked(scope);
-        let lifetime = answer
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        tokens.insert(
-            scope,
-            Held {
-                token: token.to_owned(),
-                until: Instant::now() + Duration::from_secs(lifetime).saturating_sub(EXPIRY_MARGIN),
-            },
-        );
-        if let Some(renewed) = answer.get("refresh_token").and_then(Value::as_str)
-            && renewed != refresh_token
-        {
-            self.save_refresh_token(renewed).await;
+            return Ok(token);
         }
-        Ok(token.to_owned())
     }
 
     /// The SkypeToken and the account's AMS host. `used` as in [`Self::access_token`].
     async fn skype(&self, used: Option<&str>) -> Result<(String, Option<String>), Value> {
         let mut held = self.skype.lock().await;
         if let Some(skype) = held.as_ref()
-            && Instant::now() < skype.until
+            && SystemTime::now() < skype.until
             && used != Some(skype.token.as_str())
         {
             return Ok((skype.token.clone(), skype.ams.clone()));
@@ -414,7 +470,7 @@ impl PersonalClient {
         *held = Some(Skype {
             token: token.to_owned(),
             ams: ams.clone(),
-            until: Instant::now() + Duration::from_secs(lifetime).saturating_sub(EXPIRY_MARGIN),
+            until: expiry(lifetime),
         });
         Ok((token.to_owned(), ams))
     }
@@ -440,7 +496,7 @@ impl PersonalClient {
 
     async fn prime_image_cookie(&self, skype: &str, force: bool) -> Result<(), Value> {
         let mut primed = self.image_cookie.lock().await;
-        if !force && primed.is_some_and(|until| Instant::now() < until) {
+        if !force && primed.is_some_and(|until| SystemTime::now() < until) {
             return Ok(());
         }
         if let Some(failure) = self.recent_failure(IMAGE_AUTH_URL) {
@@ -462,11 +518,12 @@ impl PersonalClient {
             return Err(self.unreachable(IMAGE_AUTH_URL, answer));
         }
         if !(200..300).contains(&status) {
-            let refused = refusal(status, &format!("imageauth_http_{status}"));
+            let mut refused = refusal(status, &format!("imageauth_http_{status}"));
+            refused["retryAfter"] = answer["retryAfter"].clone();
             return Err(self.failed(IMAGE_AUTH_URL, refused));
         }
         self.worked(IMAGE_AUTH_URL);
-        *primed = Some(Instant::now() + IMAGE_COOKIE_LIFETIME);
+        *primed = Some(SystemTime::now() + IMAGE_COOKIE_LIFETIME);
         Ok(())
     }
 
@@ -754,6 +811,10 @@ pub fn delete_saved_sign_in(account: Option<&str>) -> Result<(), String> {
     msal_store::delete_refresh_token(&keyring_key(account)).and(work)
 }
 
+fn expiry(lifetime_seconds: u64) -> SystemTime {
+    SystemTime::now() + Duration::from_secs(lifetime_seconds).saturating_sub(EXPIRY_MARGIN)
+}
+
 fn refusal(status: u16, reason: &str) -> Value {
     json!({"status": status, "body": reason})
 }
@@ -805,6 +866,11 @@ fn skype_id(token: &str) -> String {
         .unwrap_or_default()
 }
 
+fn retry_after(response: &reqwest::Response) -> Option<String> {
+    let value = response.headers().get("Retry-After")?;
+    value.to_str().ok().map(str::to_owned)
+}
+
 async fn read_answer(mut response: reqwest::Response, binary: bool) -> Value {
     let status = response.status();
     let header = |name: &str| {
@@ -814,7 +880,7 @@ async fn read_answer(mut response: reqwest::Response, binary: bool) -> Value {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
     };
-    let retry_after = header("Retry-After");
+    let retry_after = retry_after(&response);
     let content_type = header("Content-Type").unwrap_or_default();
     let mut bytes = Vec::new();
     loop {

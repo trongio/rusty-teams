@@ -385,67 +385,6 @@ impl MsalClient {
         Err(classify_error(&error_response, status))
     }
 
-    /// Exchange an authorization code for tokens (used after the OAuth login redirect).
-    pub async fn exchange_code(
-        &self,
-        code: &str,
-        redirect_uri: &str,
-        client_id: &str,
-        code_verifier: &str,
-        tenant: &str,
-    ) -> Result<TokenGrant, TokenError> {
-        let _permit = self.rate.acquire().await.expect("semaphore closed");
-
-        let url = TOKEN_ENDPOINT_TEMPLATE.replace("{tenant}", tenant);
-
-        let form_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", client_id)
-            .append_pair("grant_type", "authorization_code")
-            .append_pair("code", code)
-            .append_pair("redirect_uri", redirect_uri)
-            .append_pair("code_verifier", code_verifier)
-            .finish();
-
-        let response = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(form_body)
-            .send()
-            .await
-            .map_err(|e: reqwest::Error| TokenError::Retryable(e.to_string()))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e: reqwest::Error| TokenError::Retryable(e.to_string()))?;
-
-        if status.is_success() {
-            let token_response: TokenResponse =
-                serde_json::from_str(&body).map_err(|e| TokenError::Retryable(e.to_string()))?;
-            return Ok(TokenGrant {
-                access_token: token_response.access_token,
-                refresh_token: token_response.refresh_token,
-                expires_in: Duration::from_secs(token_response.expires_in),
-                scopes: token_response
-                    .scope
-                    .unwrap_or_default()
-                    .split(' ')
-                    .map(str::to_owned)
-                    .collect(),
-            });
-        }
-
-        let error_response: ErrorResponse = serde_json::from_str(&body).unwrap_or(ErrorResponse {
-            error: format!("HTTP {}", status.as_u16()),
-            error_description: Some(body.chars().take(300).collect()),
-            error_codes: None,
-        });
-
-        Err(classify_error(&error_response, status))
-    }
-
     /// Start the device code flow: request a device code from Microsoft.
     pub async fn device_code_request(
         &self,
@@ -624,39 +563,6 @@ fn classify_error(response: &ErrorResponse, status: reqwest::StatusCode) -> Toke
     TokenError::PermanentRefusal(detail)
 }
 
-/// Generate a PKCE code verifier (43-128 chars, URL-safe random bytes).
-pub fn pkce_verifier() -> String {
-    let mut bytes = [0u8; 32];
-    ring::rand::SystemRandom::new()
-        .fill(&mut bytes)
-        .expect("system random");
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// Compute the S256 code challenge from a code verifier.
-pub fn pkce_challenge(verifier: &str) -> String {
-    use ring::digest;
-    let hash = digest::digest(&digest::SHA256, verifier.as_bytes());
-    URL_SAFE_NO_PAD.encode(hash.as_ref())
-}
-
-/// Generate a random state parameter for CSRF protection.
-pub fn random_state() -> String {
-    let mut bytes = [0u8; 32];
-    ring::rand::SystemRandom::new()
-        .fill(&mut bytes)
-        .expect("system random");
-    hex_encode(&bytes)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
 /// Add ±20% jitter to a duration.
 fn jittered(base: Duration) -> Duration {
     let mut bytes = [0u8; 4];
@@ -705,27 +611,6 @@ pub fn tenant_from_token(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pkce_verifier_has_correct_length() {
-        let verifier = pkce_verifier();
-        assert!(verifier.len() >= 43 && verifier.len() <= 128);
-    }
-
-    #[test]
-    fn pkce_challenge_is_url_safe_base64() {
-        let verifier = pkce_verifier();
-        let challenge = pkce_challenge(&verifier);
-        assert!(URL_SAFE_NO_PAD.decode(&challenge).is_ok());
-        assert_eq!(URL_SAFE_NO_PAD.decode(&challenge).unwrap().len(), 32);
-    }
-
-    #[test]
-    fn random_state_is_64_hex_chars() {
-        let state = random_state();
-        assert_eq!(state.len(), 64);
-        assert!(state.chars().all(|c| c.is_ascii_hexdigit()));
-    }
 
     #[test]
     fn jitter_stays_within_range() {

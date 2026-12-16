@@ -482,6 +482,12 @@ impl NativeTrouter {
                 Ended::Lost { was_ready, reason } => {
                     if was_ready {
                         self.forward(&status_payload("disconnected", reason));
+                    } else if self.config.app == App::Personal
+                        && reason != "not_connected"
+                        && self.retry == 0
+                    {
+                        // The socket opened but was not let in: the token may be the reason.
+                        self.force_refresh = true;
                     }
                     // A caller waits for proof: the new socket gives it, so connect at once.
                     let delay = if reason == NO_PROOF {

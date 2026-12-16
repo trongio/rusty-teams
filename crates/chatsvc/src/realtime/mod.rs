@@ -146,6 +146,7 @@ impl Realtime {
             Liveness::default()
         };
         let task = if native {
+            let personal = config.app == App::Personal;
             let mut trouter = NativeTrouter::new(
                 session,
                 config,
@@ -156,7 +157,10 @@ impl Realtime {
                 resend.clone(),
                 liveness.clone(),
             );
-            trouter.token().await?;
+            // Personal realtime is started once, maybe before the network is up: `run` retries.
+            if !personal {
+                trouter.token().await?;
+            }
             tokio::spawn(trouter.run(stop_receiver))
         } else {
             let script = runner::PageScript::new(&config);

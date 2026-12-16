@@ -140,28 +140,6 @@ impl Session {
         })
     }
 
-    /// Create a session backed by a native MSAL client instead of a browser page.
-    pub async fn with_msal(
-        transport: Arc<dyn Transport>,
-        config: SessionConfig,
-        client: Arc<MsalClient>,
-        credential: RefreshCredential,
-    ) -> Result<Self> {
-        transport.check().await?;
-        Ok(Session {
-            native: native_http(&config),
-            tenant: None,
-            transport,
-            tabs: Self::page_connections(&config),
-            config,
-            force_refresh: Arc::new(AtomicUsize::new(0)),
-            no_token_until: Arc::default(),
-            token_waits: Arc::default(),
-            msal_client: Some(client),
-            msal_credential: Some(Arc::new(tokio::sync::RwLock::new(Some(credential)))),
-        })
-    }
-
     pub fn msal_client(&self) -> Option<&Arc<MsalClient>> {
         self.msal_client.as_ref()
     }

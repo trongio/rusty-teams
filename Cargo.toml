@@ -71,6 +71,140 @@ codegen-units = 256
 [profile.release.package."*"]
 codegen-units = 16
 
+# For an installed copy: `cargo build -p app --profile dist`. Optimised for size, but much slower to
+# build; what draws, decodes or runs during a call keeps its speed.
+[profile.dist]
+inherits = "release"
+incremental = false
+codegen-units = 1
+lto = "fat"
+opt-level = "s"
+strip = "symbols"
+
+[profile.dist.package."*"]
+codegen-units = 1
+opt-level = "s"
+
+[profile.dist.package.calling]
+opt-level = 3
+
+[profile.dist.package.cosmic-text]
+opt-level = 3
+
+[profile.dist.package.gpui-pre]
+opt-level = 3
+
+[profile.dist.package.gpui-pre-linux]
+opt-level = 3
+
+[profile.dist.package.gpui-pre-sum-tree]
+opt-level = 3
+
+[profile.dist.package.gpui-pre-wgpu]
+opt-level = 3
+
+[profile.dist.package.image]
+opt-level = 3
+
+[profile.dist.package.image-webp]
+opt-level = 3
+
+[profile.dist.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dist.package.libwebrtc]
+opt-level = 3
+
+[profile.dist.package.lyon_tessellation]
+opt-level = 3
+
+[profile.dist.package.matrixmultiply]
+opt-level = 3
+
+[profile.dist.package.memchr]
+opt-level = 3
+
+[profile.dist.package.moxcms]
+opt-level = 3
+
+[profile.dist.package.ndarray]
+opt-level = 3
+
+[profile.dist.package.png]
+opt-level = 3
+
+[profile.dist.package.realfft]
+opt-level = 3
+
+[profile.dist.package.resvg]
+opt-level = 3
+
+[profile.dist.package.ring]
+opt-level = 3
+
+[profile.dist.package.rustfft]
+opt-level = 3
+
+[profile.dist.package.rustybuzz]
+opt-level = 3
+
+[profile.dist.package.skrifa]
+opt-level = 3
+
+[profile.dist.package.swash]
+opt-level = 3
+
+[profile.dist.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.dist.package.symphonia-core]
+opt-level = 3
+
+[profile.dist.package.taffy]
+opt-level = 3
+
+[profile.dist.package.tiny-skia]
+opt-level = 3
+
+[profile.dist.package.tract-core]
+opt-level = 3
+
+[profile.dist.package.tract-data]
+opt-level = 3
+
+[profile.dist.package.tract-linalg]
+opt-level = 3
+
+[profile.dist.package.webrtc-sys]
+opt-level = 3
+
+[profile.dist.package.wgpu-core]
+opt-level = 3
+
+[profile.dist.package.wgpu-hal]
+opt-level = 3
+
+[profile.dist.package.zune-inflate]
+opt-level = 3
+
+[profile.dist.package.zune-jpeg]
+opt-level = 3
+
+[profile.dist.package.app]
+opt-level = "s"
+
+[profile.dist.package.app-base]
+opt-level = "s"
+
+[profile.dist.package.app-call-model]
+opt-level = "s"
+
+[profile.dist.package.app-ui-kit]
+opt-level = "s"
+
+[profile.dist.package.app-state]
+opt-level = "s"
+
 [profile.release.package.app]
 opt-level = 1
 

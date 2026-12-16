@@ -702,7 +702,7 @@ auth:
     sign_in_page: "Página de inicio de sesión: %{host}"
     device_code: "Debes iniciar sesión. Introduce el código %{code} en %{page}"
     device_code_action: "Copiar código y abrir página"
-    device_code_expired: "El código de inicio de sesión ya no es válido"
+    device_code_stopped: "Inicio de sesión detenido. Elige Iniciar sesión para obtener un código nuevo"
 shell:
   settings_and_more: Configuración y más
 status_menu:

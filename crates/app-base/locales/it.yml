@@ -727,7 +727,7 @@ auth:
     sign_in_page: "Pagina di accesso: %{host}"
     device_code: "Accesso richiesto. Inserisci il codice %{code} su %{page}"
     device_code_action: "Copia il codice e apri la pagina"
-    device_code_expired: "Il codice di accesso non è più valido"
+    device_code_stopped: "Accesso interrotto. Scegli Accedi per ottenere un nuovo codice"
   email_prompt:
     title: Accedi a Teams
     hint: Immetti il tuo indirizzo di posta elettronica in modo che l'app possa distinguere un account aziendale o dell'istituto di istruzione da uno personale.

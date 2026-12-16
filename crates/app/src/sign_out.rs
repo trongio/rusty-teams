@@ -192,12 +192,35 @@ fn attempts(marker_text: &str) -> u32 {
 /// Removes the session and the account's files of both contexts. Returns what could not be
 /// removed.
 fn remove_account(account: &Account, data_dir: &Path) -> Vec<String> {
-    remove_saved_sign_in(account);
+    let login = remove_saved_sign_in(account);
     remove_calendar_credentials(&account_paths(data_dir));
-    let targets = account_paths(data_dir);
+    // Listed after the caches were read: opening one may have left its journal files.
+    let mut targets = account_paths(data_dir);
+    if let Some(parent) = data_dir.parent() {
+        targets.extend(old_browser_profiles(account, parent));
+    }
     remove_all(&targets, Instant::now() + REMOVE_WAIT)
         .into_iter()
         .map(|(path, error)| format!("{}: {error}", path.display()))
+        .chain(login.err())
+        .collect()
+}
+
+/// Up to 0.10 the login was kept in hidden browser profiles next to the data folder.
+fn old_browser_profiles(account: &Account, parent: &Path) -> Vec<PathBuf> {
+    use app_base::account_context::TeamsContext;
+    [TeamsContext::Work, TeamsContext::Personal]
+        .into_iter()
+        .flat_map(|context| {
+            [
+                context.chrome_profile_name(),
+                context.firefox_profile_name(),
+            ]
+        })
+        .flat_map(|name| {
+            let name = account.scoped(name);
+            ["", ".mode", ".mcas"].map(|end| parent.join(format!("{name}{end}")))
+        })
         .collect()
 }
 
@@ -231,19 +254,16 @@ fn cache_suffix(name: &str) -> Option<&str> {
 }
 
 /// The login sits in the OS keyring, outside the files.
-fn remove_saved_sign_in(account: &Account) {
+fn remove_saved_sign_in(account: &Account) -> Result<(), String> {
     let name = account.name().map(str::to_owned);
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(session::delete_saved_sign_in(name.as_deref()));
     });
-    match receiver.recv_timeout(KEYRING_WAIT) {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            app_base::diagnostics::record(format!("sign-out: login not removed: {error}"));
-        }
-        Err(_) => app_base::diagnostics::record("sign-out: the keyring did not answer"),
-    }
+    receiver
+        .recv_timeout(KEYRING_WAIT)
+        .unwrap_or_else(|_| Err("no answer".to_owned()))
+        .map_err(|error| format!("saved login: {error}"))
 }
 
 /// Calendar credentials sit in the OS keyring, outside the files, for every org.
@@ -321,6 +341,23 @@ mod tests {
     use std::time::Instant;
 
     use super::{account_paths, attempts, custom_session, is_account_entry, remove, remove_all};
+
+    #[test]
+    fn the_old_browser_profiles_of_this_account_only_go_with_it() {
+        let parent = std::path::Path::new("/data");
+        let own = super::old_browser_profiles(&store::account::Account::default(), parent);
+        for name in [
+            "rusty-teams-chrome",
+            "rusty-teams-chrome.mode",
+            "rusty-teams-firefox-personal",
+            "rusty-teams-chrome-personal.mcas",
+        ] {
+            assert!(own.contains(&parent.join(name)), "{name}");
+        }
+        let named = store::account::Account::named("second").unwrap();
+        let other = super::old_browser_profiles(&named, parent);
+        assert!(other.iter().all(|path| !own.contains(path)));
+    }
 
     #[test]
     fn counts_the_starts_that_tried() {

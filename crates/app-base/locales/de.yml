@@ -1229,7 +1229,7 @@ auth:
     sign_in_page: "Anmeldeseite: %{host}"
     device_code: "Anmeldung erforderlich. Gib den Code %{code} auf %{page} ein"
     device_code_action: "Code kopieren und Seite öffnen"
-    device_code_expired: "Der Anmeldecode ist nicht mehr gültig"
+    device_code_stopped: "Anmeldung angehalten. Wähle Anmelden für einen neuen Code"
   email_prompt:
     title: Bei Teams anmelden
     hint: Gib deine E-Mail-Adresse ein, damit die App ein Arbeits- oder Schulkonto von einem persönlichen Konto unterscheiden kann.
