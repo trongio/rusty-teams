@@ -1052,6 +1052,38 @@ impl Signaling {
         .await
     }
 
+    /// Gives the call leg new callback addresses, as Teams web does when its socket moved.
+    pub async fn move_call_links(
+        &self,
+        call_leg_url: &str,
+        callbacks: &CallbackLinks,
+    ) -> Result<()> {
+        self.post_json(
+            "POST callLeg new links",
+            call_leg_url,
+            moved_call_links_body(callbacks),
+        )
+        .await
+    }
+
+    /// Gives the conversation new callback addresses. The answer may bring the roster.
+    pub async fn move_conversation_links(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+        callbacks: &CallbackLinks,
+    ) -> Result<Option<Value>> {
+        let url = conversation.link("notificationLinks")?;
+        let mut answer = self
+            .post_json_body(
+                "POST notificationLinks",
+                url,
+                notification_links_body(from, callbacks),
+            )
+            .await?;
+        Ok(Some(answer["roster"].take()).filter(Value::is_object))
+    }
+
     pub async fn keep_conversation_alive(
         &self,
         conversation: &Conversation,
@@ -1400,6 +1432,21 @@ pub fn escalation_answer_body(
             "links": {"mediaAcknowledgement": callbacks.call("mediaAcknowledgement")},
             "clientContentForMediaController": media_controller_links(callbacks),
             "mediaContent": media_content(answer_sdp, media_leg_id, false),
+        },
+    })
+}
+
+/// Source: `callParticipantUpdate` of the Teams web calling package (`updateKeepAliveUrl`).
+pub fn moved_call_links_body(callbacks: &CallbackLinks) -> Value {
+    let mut links = acceptance_links(callbacks);
+    links.extend(link_map(&CALL_LINK_NAMES, |name| callbacks.call(name)));
+    links.extend(link_map(&["mediaAcknowledgement", "rejection"], |name| {
+        callbacks.call(name)
+    }));
+    json!({
+        "callParticipantUpdate": {
+            "links": links,
+            "clientContentForMediaController": media_controller_links(callbacks),
         },
     })
 }
@@ -2198,6 +2245,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(null_details.meeting_state, None);
+    }
+
+    #[test]
+    fn a_moved_call_hands_out_every_address_at_the_new_socket() {
+        let callbacks = CallbackLinks::new("https://new.example/v4/f/b/", "call-1");
+        let body = moved_call_links_body(&callbacks);
+        let update = &body["callParticipantUpdate"];
+        for name in [
+            "end",
+            "mediaRenegotiation",
+            "mediaAnswer",
+            "mediaAcknowledgement",
+        ] {
+            let link = update["links"][name].as_str().unwrap();
+            assert!(link.starts_with("https://new.example/v4/f/b/callAgent/call-1/"));
+            assert!(link.ends_with(&format!("/call/{name}/")), "{link}");
+        }
+        assert!(update["clientContentForMediaController"]["controlVideoStreaming"].is_string());
     }
 
     #[test]

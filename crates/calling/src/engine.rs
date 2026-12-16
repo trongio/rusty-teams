@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use chatsvc::{
     CallbackReplier, Confirmed, InstanceNames, Liveness, Realtime, RealtimeConfig, RealtimeEvent,
-    StatusEvent, TrouterCallback, TrouterEndpoint,
+    StatusEvent, StatusKind, TrouterCallback, TrouterEndpoint,
 };
 use session::Session;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -172,6 +172,8 @@ pub(crate) struct Inner {
     pub(crate) gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) relay: RelayCache,
     endpoint: Mutex<TrouterEndpoint>,
+    /// Counts up whenever running calls have to hand out their callback addresses again.
+    socket_back: watch::Sender<u64>,
     liveness: Liveness,
     routes: Mutex<HashMap<String, Route>>,
     rings: Mutex<HashMap<u64, mpsc::UnboundedSender<RingCommand>>>,
@@ -230,6 +232,25 @@ impl Inner {
             .expect("routes lock")
             .insert(links.call_id().to_owned(), route);
         receiver
+    }
+
+    /// The links of a running call at the socket's present address. Its route keeps the call id.
+    pub(crate) fn moved_links(&self, call_id: &str) -> CallbackLinks {
+        let links = CallbackLinks::new(&callback_base(&self.endpoint().trouter_uri), call_id);
+        if let Some(route) = self.routes.lock().expect("routes lock").get_mut(call_id) {
+            route.acceptance_reply = acceptance_acknowledgement(&links).to_string();
+        }
+        links
+    }
+
+    /// Wakes for every return of the callback socket. Already awake when `links` are outdated,
+    /// e.g. because the socket reconnected while the call was ringing.
+    pub(crate) fn socket_returns(&self, links: &CallbackLinks) -> watch::Receiver<u64> {
+        let mut returns = self.socket_back.subscribe();
+        if !links.is_at(&callback_base(&self.endpoint().trouter_uri)) {
+            returns.mark_changed();
+        }
+        returns
     }
 
     pub(crate) fn unregister_route(&self, call_id: &str) {
@@ -384,6 +405,7 @@ impl CallEngine {
             replier,
             gate: Arc::new(tokio::sync::Mutex::new(())),
             endpoint: Mutex::new(endpoint),
+            socket_back: watch::channel(0).0,
             liveness: realtime.liveness(),
             routes: Mutex::default(),
             rings: Mutex::default(),
@@ -524,13 +546,47 @@ impl CallEngine {
     }
 }
 
+/// Tells when the callback socket is back: Teams then sends nothing to the old address, and what it
+/// sent in between is lost even when the address stayed.
+#[derive(Default)]
+struct SocketReturns {
+    away: bool,
+    moved: bool,
+}
+
+impl SocketReturns {
+    fn on_endpoint(&mut self, before: &TrouterEndpoint, now: &TrouterEndpoint) {
+        self.moved |= before.trouter_uri != now.trouter_uri;
+    }
+
+    fn on_status(&mut self, kind: StatusKind) -> bool {
+        match kind {
+            StatusKind::Disconnected => self.away = true,
+            StatusKind::Connected if self.away || self.moved => {
+                *self = SocketReturns::default();
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 async fn pump_realtime(mut realtime: Realtime, inner: Arc<Inner>, mut stop: oneshot::Receiver<()>) {
     let mut last_status = None;
+    let mut returns = SocketReturns::default();
     loop {
         tokio::select! {
             event = realtime.recv() => match event {
-                Some(RealtimeEvent::Endpoint(endpoint)) => *inner.endpoint.lock().expect("endpoint lock") = endpoint,
+                Some(RealtimeEvent::Endpoint(endpoint)) => {
+                    let mut current = inner.endpoint.lock().expect("endpoint lock");
+                    returns.on_endpoint(&current, &endpoint);
+                    *current = endpoint;
+                }
                 Some(RealtimeEvent::Status(status)) => {
+                    if returns.on_status(status.kind) {
+                        inner.socket_back.send_modify(|count| *count += 1);
+                    }
                     if last_status.as_ref() != Some(&status) {
                         inner.emit(EngineEvent::CallbackSocket(status.clone()));
                         last_status = Some(status);
@@ -742,6 +798,31 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(next.file_name().unwrap().to_string_lossy().into_owned() > format!("{:015}", 6));
+    }
+
+    #[test]
+    fn a_call_hears_of_the_socket_once_per_return() {
+        let at = |uri: &str| TrouterEndpoint {
+            endpoint_id: "ep".into(),
+            trouter_uri: uri.into(),
+        };
+        let mut returns = SocketReturns::default();
+        // The first connection, and the page worker announcing the same address again.
+        assert!(!returns.on_status(StatusKind::Connected));
+        returns.on_endpoint(&at("a"), &at("a"));
+        assert!(!returns.on_status(StatusKind::Connected));
+        // Back at a new address.
+        returns.on_status(StatusKind::Disconnected);
+        returns.on_endpoint(&at("a"), &at("b"));
+        assert!(returns.on_status(StatusKind::Connected));
+        assert!(!returns.on_status(StatusKind::Connected));
+        // Back at the same address: what came in between is still lost.
+        returns.on_status(StatusKind::Disconnected);
+        returns.on_endpoint(&at("b"), &at("b"));
+        assert!(returns.on_status(StatusKind::Connected));
+        // A new address without a reported loss.
+        returns.on_endpoint(&at("b"), &at("c"));
+        assert!(returns.on_status(StatusKind::Connected));
     }
 
     #[test]

@@ -14,6 +14,11 @@ pub(super) struct DriveState {
     pub(super) _device_watcher: crate::device_watch::DeviceWatcher,
     pub(super) own_mri: String,
     pub(super) links: CallbackLinks,
+    pub(super) socket_returns: tokio::sync::watch::Receiver<u64>,
+    pub(super) link_move: Option<link_move::LinkMove>,
+    pub(super) moved_roster_tx: mpsc::UnboundedSender<Value>,
+    pub(super) moved_roster_rx: mpsc::UnboundedReceiver<Value>,
+    pub(super) renegotiations: u32,
     pub(super) participant: Participant,
     pub(super) callbacks: mpsc::UnboundedReceiver<TrouterCallback>,
     pub(super) grant: RelayGrant,
@@ -749,10 +754,17 @@ pub(super) async fn prepare(
     let (echo_add_tx, mut echo_add_rx) = mpsc::unbounded_channel::<Result<()>>();
     let mut echo_add_pending = false;
 
+    let (moved_roster_tx, moved_roster_rx) = mpsc::unbounded_channel();
+
     let mut drive_state = DriveState {
         _device_watcher,
         own_mri,
+        socket_returns: inner.socket_returns(&links),
         links,
+        link_move: None,
+        moved_roster_tx,
+        moved_roster_rx,
+        renegotiations: 0,
         participant,
         callbacks,
         grant,

@@ -2,6 +2,7 @@ mod audio_switch;
 mod bots;
 mod commands;
 mod escalation;
+mod link_move;
 mod media_ticks;
 mod mic_start;
 mod peer_sdp;
@@ -26,6 +27,7 @@ use libwebrtc::prelude::*;
 use libwebrtc::rtp_transceiver::{RtpTransceiver, RtpTransceiverDirection, RtpTransceiverInit};
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::RtcStats;
+use serde_json::Value;
 use session::Session;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -615,6 +617,8 @@ async fn drive(
             && reconnect_deadline.is_some_and(|end| end > Instant::now());
         let wake = tokio::select! {
             Some(callback) = session.callbacks.recv() => DriveWake::Callback(callback),
+            Ok(()) = session.socket_returns.changed() => DriveWake::SocketBack,
+            Some(roster) = session.moved_roster_rx.recv() => DriveWake::MovedRoster(roster),
             Some(result) = session.echo_add_rx.recv(), if echo_add_pending => DriveWake::EchoAdd(result),
             Some(event) = session.current.events.recv() => DriveWake::Peer(event),
             Some(event) = next_peer_event(&mut session.next) => DriveWake::NextPeer(event),
@@ -662,6 +666,30 @@ async fn drive(
                     callback,
                 )
                 .await?
+            }
+            DriveWake::SocketBack => {
+                link_move::start(&mut session, inner, timeline);
+                setup::DriveStep::Stay
+            }
+            DriveWake::MovedRoster(roster) => {
+                let changed = link_move::apply(&mut session.roster, &session.own_mri, &roster);
+                timeline.record(
+                    "roster",
+                    format!("read again after the reconnect, changed={changed}"),
+                );
+                if changed {
+                    signaling_loop::on_roster_change(
+                        &mut session,
+                        timeline,
+                        live,
+                        control,
+                        state,
+                        report,
+                    )
+                    .await
+                } else {
+                    setup::DriveStep::Stay
+                }
             }
             DriveWake::EchoAdd(result) => {
                 signaling_loop::on_echo_add(
@@ -902,6 +930,8 @@ async fn drive(
 
 enum DriveWake {
     Callback(TrouterCallback),
+    SocketBack,
+    MovedRoster(Value),
     EchoAdd(Result<()>),
     Peer(PeerEvent),
     NextPeer(PeerEvent),

@@ -5,6 +5,8 @@ use tokio::sync::Mutex;
 use super::setup::{DriveState, DriveStep};
 use super::*;
 
+const MAX_RENEGOTIATION_DUMPS: u32 = 20;
+
 fn report_stopped_share(
     s: &mut DriveState,
     options: &CallOptions,
@@ -258,6 +260,117 @@ pub(super) async fn promote_escalation(
     }
 
     Ok(DriveStep::Stay)
+}
+
+/// Follows everything that depends on who is in the call and what they send.
+pub(super) async fn on_roster_change(
+    s: &mut DriveState,
+    timeline: &Timeline,
+    live: &mut Live,
+    control: &mut CallControl,
+    state: &mut CallState,
+    report: &mut CallReport,
+) -> DriveStep {
+    let entries = s.roster.entries();
+    if let Some(line) = s.roster_report.line(&s.roster, &s.own_mri) {
+        timeline.record("roster", line);
+    }
+    control.send(CallUpdate::Roster(entries));
+    let own_server_muted = s
+        .roster
+        .members()
+        .iter()
+        .any(|member| member.mri == s.own_mri && member.server_muted);
+    let decision = sync_server_mute(own_server_muted, s.muted, s.server_mute_cleared);
+    s.server_mute_cleared = decision.cleared;
+    if decision.silence_without_signal
+        && let Some(audio) = live.audio.as_ref()
+    {
+        silence_for_server_mute(audio, s.software_audio.as_ref(), control);
+        s.muted = true;
+    }
+    if s.is_echo
+        && s.echo_watch
+            .bot_left(s.roster.members().iter().map(|member| member.mri.as_str()))
+    {
+        timeline.record("echo bot left", "test call ends like in Teams");
+        advance(state, CallSignal::RemoteEnd(EndKind::Normal), control);
+        return DriveStep::Stop;
+    }
+    if s.callee_gate.is_waiting()
+        && roster_has_callee(
+            s.roster.members().iter().map(|member| member.mri.as_str()),
+            &s.own_mri,
+        )
+    {
+        s.outgoing_deadline = None;
+        if s.callee_gate.callee_joined() {
+            advance(state, CallSignal::MediaConnected, control);
+        }
+    }
+    let own_streams = s.roster.stream_summaries(&s.own_mri);
+    if own_streams != report.own_streams {
+        timeline.record("own media streams", own_streams.join("; "));
+        report.own_streams = own_streams;
+    }
+    send_receive_change(control, s.video.reselect(&s.roster));
+    if let Some(replacement) = s.roster.transfer_replacement(&s.own_mri)
+        && s.sent_replacement.as_ref() != Some(&replacement)
+    {
+        s.sent_replacement = Some(replacement.clone());
+        control.send(CallUpdate::ReplacementLink(replacement));
+    }
+    if let Some(in_lobby) = s.roster.is_in_lobby(&s.own_mri)
+        && in_lobby != s.lobby
+    {
+        s.lobby = in_lobby;
+        control.send(CallUpdate::Lobby(s.lobby));
+    }
+    if s.roster.caption_bot().is_some() {
+        s.bot_pending = false;
+    }
+    let audio_only = s
+        .roster
+        .caption_bot()
+        .is_some_and(|bot| bot.recording && bot.audio_only);
+    if audio_only != s.recording_audio_only {
+        s.recording_audio_only = audio_only;
+        control.send(CallUpdate::RecordingAudioOnly(audio_only));
+    }
+    if s.caption_flow.wanted() {
+        run_bot_steps(
+            BotJob::Captions,
+            &mut s.caption_flow,
+            &s.roster,
+            &s.remote,
+            &s.links,
+            s.meeting_chat.as_deref(),
+            &RecordingPlan::default(),
+            &mut s.bot_pending,
+            control,
+            timeline,
+        )
+        .await;
+        if s.caption_flow.on() {
+            s.caption_deadline = None;
+        }
+    }
+    if s.recording_flow.wanted() {
+        run_bot_steps(
+            BotJob::Recording,
+            &mut s.recording_flow,
+            &s.roster,
+            &s.remote,
+            &s.links,
+            s.meeting_chat.as_deref(),
+            &s.recording_plan,
+            &mut s.bot_pending,
+            control,
+            timeline,
+        )
+        .await;
+    }
+    DriveStep::Stay
 }
 
 #[allow(unused_variables, unreachable_code, clippy::too_many_arguments)]
@@ -675,6 +788,11 @@ pub(super) async fn on_callback(
             }
         }
         Ok(CallEvent::MediaRenegotiation(renegotiation)) => {
+            s.renegotiations += 1;
+            if s.renegotiations <= MAX_RENEGOTIATION_DUMPS {
+                let name = format!("5-renegotiation-{:02}-teams-offer.sdp", s.renegotiations);
+                dump_sdp(options, &name, &renegotiation.sdp);
+            }
             if !renegotiation.escalation
                 && !renegotiation.new_offer
                 && let Some(pending) = s.same_peer.take()
@@ -1016,106 +1134,11 @@ pub(super) async fn on_callback(
             }
         }
         Ok(CallEvent::RosterUpdate(body)) => {
-            if s.roster.apply(&body) {
-                let entries = s.roster.entries();
-                if let Some(line) = s.roster_report.line(&s.roster, &s.own_mri) {
-                    timeline.record("roster", line);
-                }
-                control.send(CallUpdate::Roster(entries));
-                let own_server_muted = s
-                    .roster
-                    .members()
-                    .iter()
-                    .any(|member| member.mri == s.own_mri && member.server_muted);
-                let decision = sync_server_mute(own_server_muted, s.muted, s.server_mute_cleared);
-                s.server_mute_cleared = decision.cleared;
-                if decision.silence_without_signal
-                    && let Some(audio) = live.audio.as_ref()
-                {
-                    silence_for_server_mute(audio, s.software_audio.as_ref(), control);
-                    s.muted = true;
-                }
-                if s.is_echo
-                    && s.echo_watch
-                        .bot_left(s.roster.members().iter().map(|member| member.mri.as_str()))
-                {
-                    timeline.record("echo bot left", "test call ends like in Teams");
-                    advance(state, CallSignal::RemoteEnd(EndKind::Normal), control);
-                    return Ok(DriveStep::Stop);
-                }
-                if s.callee_gate.is_waiting()
-                    && roster_has_callee(
-                        s.roster.members().iter().map(|member| member.mri.as_str()),
-                        &s.own_mri,
-                    )
-                {
-                    s.outgoing_deadline = None;
-                    if s.callee_gate.callee_joined() {
-                        advance(state, CallSignal::MediaConnected, control);
-                    }
-                }
-                let own_streams = s.roster.stream_summaries(&s.own_mri);
-                if own_streams != report.own_streams {
-                    timeline.record("own media streams", own_streams.join("; "));
-                    report.own_streams = own_streams;
-                }
-                send_receive_change(control, s.video.reselect(&s.roster));
-                if let Some(replacement) = s.roster.transfer_replacement(&s.own_mri)
-                    && s.sent_replacement.as_ref() != Some(&replacement)
-                {
-                    s.sent_replacement = Some(replacement.clone());
-                    control.send(CallUpdate::ReplacementLink(replacement));
-                }
-                if let Some(in_lobby) = s.roster.is_in_lobby(&s.own_mri)
-                    && in_lobby != s.lobby
-                {
-                    s.lobby = in_lobby;
-                    control.send(CallUpdate::Lobby(s.lobby));
-                }
-                if s.roster.caption_bot().is_some() {
-                    s.bot_pending = false;
-                }
-                let audio_only = s
-                    .roster
-                    .caption_bot()
-                    .is_some_and(|bot| bot.recording && bot.audio_only);
-                if audio_only != s.recording_audio_only {
-                    s.recording_audio_only = audio_only;
-                    control.send(CallUpdate::RecordingAudioOnly(audio_only));
-                }
-                if s.caption_flow.wanted() {
-                    run_bot_steps(
-                        BotJob::Captions,
-                        &mut s.caption_flow,
-                        &s.roster,
-                        &s.remote,
-                        &s.links,
-                        s.meeting_chat.as_deref(),
-                        &RecordingPlan::default(),
-                        &mut s.bot_pending,
-                        control,
-                        timeline,
-                    )
-                    .await;
-                    if s.caption_flow.on() {
-                        s.caption_deadline = None;
-                    }
-                }
-                if s.recording_flow.wanted() {
-                    run_bot_steps(
-                        BotJob::Recording,
-                        &mut s.recording_flow,
-                        &s.roster,
-                        &s.remote,
-                        &s.links,
-                        s.meeting_chat.as_deref(),
-                        &s.recording_plan,
-                        &mut s.bot_pending,
-                        control,
-                        timeline,
-                    )
-                    .await;
-                }
+            if s.roster.apply(&body)
+                && let DriveStep::Stop =
+                    on_roster_change(s, timeline, live, control, state, report).await
+            {
+                return Ok(DriveStep::Stop);
             }
         }
         Ok(CallEvent::AddParticipantFailure(body)) => {

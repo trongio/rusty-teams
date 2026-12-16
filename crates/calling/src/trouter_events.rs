@@ -528,6 +528,10 @@ impl CallbackLinks {
         &self.call_id
     }
 
+    pub(crate) fn is_at(&self, surl: &str) -> bool {
+        self.base.trim_end_matches('/') == surl.trim_end_matches('/')
+    }
+
     pub fn link(&self, scope: &str, event: &str) -> String {
         let tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
         format!(
