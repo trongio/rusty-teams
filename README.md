@@ -23,11 +23,12 @@
 
 ## Install
 
-Download the build for your platform from [Releases](https://github.com/danieldaeschle/rusty-teams/releases) and sign in with your work account.
+> **This fork** connects **personal Microsoft accounts** without a hidden browser. Work and school accounts do not work in it yet, and it is built for Linux only: for those, use the [original project](https://github.com/danieldaeschle/rusty-teams).
 
-- Works in company tenants: just sign in with your work account. Nothing to register, it uses the Teams web app your account may already use.
+Download the `.deb` from [this fork's releases](https://github.com/trongio/rusty-teams/releases). To sign in, enter the code the app shows at microsoft.com/link.
+
 - Starts from a local cache, then syncs live over the Teams realtime socket.
-- Never sees your password. The Microsoft session stays in the sign-in browser profile; Google Calendar refresh tokens go to the OS keyring.
+- Never sees your password. The sign-in and Google Calendar refresh tokens go to the OS keyring.
 
 Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>`. A nightly updates to newer nightlies and then to the next release.
 
@@ -82,17 +83,16 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 | | Windows | Linux | macOS |
 |---|---|---|---|
 | Download | `.exe` (x64, ARM64) | `.tar.gz`, AppImage, deb, rpm, Arch package, Flatpak | `.app` (Apple Silicon, macOS 14+) |
-| Sign-in | Embedded WebView2 | Your browser, headless | Your browser, headless |
+| Sign-in | Not in this fork | Code on Microsoft's page | Not built |
 | Tray | Yes | StatusNotifierItem | Menu bar |
 | Updates | Download in the background, restart when idle | Asks, when installed under `~/.local`. Flatpak does not check | Opens the release page |
 
 <details>
-<summary><b>Sign-in on Linux and macOS</b></summary>
+<summary><b>Sign-in</b></summary>
 
-- Uses your default browser if it is Chromium- or Firefox-based, else the first one installed: Chrome, Chromium, Edge, Brave, Helium, Vivaldi, Firefox, Zen, LibreWolf, Floorp.
-- Settings > General > Teams session browser picks another one.
-- The browser runs headless with its own profile and only shows a window when Teams asks you to sign in.
-- `--endpoint` connects to a Chrome you started yourself.
+- The app shows a code. **Copy code and open page** copies it and opens Microsoft's page in your browser.
+- The code is valid for 15 minutes. After that, **Sign in** gets a new one.
+- The browser is needed for this step only.
 
 </details>
 
@@ -131,26 +131,20 @@ Rusty Teams signs you in through a hidden Teams web page and borrows that page's
 |  calling    signaling and libwebrtc                                      |
 |  graph      Microsoft Graph                                              |
 |  chatsvc    realtime, pins, folders, receipts                            |
-|  session    requests inside the Teams page                               |
+|  session    sign-in and requests                                         |
 |  mcp        local MCP server                                             |
 +------------------------------------|-------------------------------------+
-                                     | DevTools protocol (CDP)
-+------------------------------------v-------------------------------------+
-|  Hidden browser page on teams.cloud.microsoft, own profile               |
-|  webview: WebView2 (Windows)   or   browser: Chrome with a debug port    |
-+------------------------------------|-------------------------------------+
-                                     | HTTPS with the page's own MSAL tokens
+                                     | HTTPS and WebSocket
                Graph  |  chat service (ic3)  |  presence  |  Trouter socket
 ```
 
 <details>
 <summary><b>Sign-in and tokens</b></summary>
 
-1. A hidden browser page loads Teams web with its own profile. On Windows this is WebView2, so single sign-on with the Windows account usually just works. On Linux, an identity broker on the session bus (Intune broker or Himmelblau) provides SSO, so device-based conditional access passes.
-2. If Teams asks for a login, the login window shows itself. Afterwards the page stays parked in the background.
-3. A small script (`crates/session/assets/fetch.js`) picks the matching token from the page's MSAL cache and refreshes it when needed.
-4. Rust sends the requests itself and keeps access tokens in memory only, never logged. The Microsoft session persists in the sign-in browser profile: its MSAL cache is on disk and its cache-key cookie is kept for 90 days (`crates/session/src/msal_key.rs`). `TEAMS_PAGE_FETCH=1` sends everything through the page instead.
-5. The Trouter socket is opened from Rust too, so the page can stay parked during a call.
+1. A personal account signs in with a device code on Microsoft's page, so the app never sees the password.
+2. The refresh token is kept in the OS keyring only, access tokens in memory only; neither is logged. Without a keyring the sign-in lasts until the app closes.
+3. Rust sends all requests and opens the Trouter socket itself (`crates/session/src/personal_client.rs`).
+4. Refused sign-in requests wait longer each time and follow `Retry-After`.
 
 Google Calendar refresh tokens use the OS keyring, keyed by account id; access tokens stay in memory. Existing plaintext Google tokens are removed from calendar metadata only after their keyring write succeeds. If the keyring is unavailable, the existing tokens remain in the private database and migration retries after restart. Inactive organizations keep their legacy plaintext tokens until that organization's calendar accounts are loaded. Connecting a Google account requires an available keyring.
 
@@ -186,9 +180,7 @@ Google Calendar refresh tokens use the OS keyring, keyed by account id; access t
 | `mcp` | Local MCP server |
 | `graph` | Typed Microsoft Graph client with batching and paging |
 | `chatsvc` | Teams chat service: Trouter realtime, pins, folders, receipts |
-| `session` | `Transport` trait, CDP session, in-page fetch |
-| `webview` | Hidden WebView2 host (Windows only) |
-| `browser` | Chrome lifecycle and watchdog for the CDP transport |
+| `session` | Sign-in, `Transport` trait, requests, CDP session for `--endpoint` |
 | `cli` | `teams-probe`, a read-only end-to-end check |
 
 </details>

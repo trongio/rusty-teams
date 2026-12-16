@@ -12,14 +12,14 @@
   </developer>
   <description>
     <p>
-      Rusty Teams is a native Microsoft Teams client written in Rust. It signs in through
-      a Teams web page in your own browser, never sees your password and keeps a local
+      Rusty Teams is a native Microsoft Teams client written in Rust. You sign in
+      with a code on Microsoft's page. It never sees your password and keeps a local
       cache, so chats open instantly and stay readable offline.
     </p>
     <ul>
       <li>Chats, channels, meetings and calls with video and screen sharing</li>
       <li>Desktop notifications and a tray icon</li>
-      <li>Needs a Chromium- or Firefox-based browser for the Teams session</li>
+      <li>For personal Microsoft accounts</li>
     </ul>
   </description>
   <!-- The desktop id is the window's app id (rusty-teams), so docks pair the window with it. -->
