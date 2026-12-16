@@ -1015,6 +1015,20 @@ mod re_offer_tests {
         moved: Option<String>,
     }
 
+    #[tokio::test]
+    async fn libwebrtc_takes_the_stream_ids_of_a_folded_share_line() {
+        let folded = with_second_video_line(OFFER).replace(
+            "a=mid:video_2",
+            "a=mid:video_2\r\na=x-multi-stream:2 60400 100 50",
+        );
+        let remote = from_teams_offer(&folded).unwrap();
+        for group in ["FID 60400 60450", "FID 60500 60550"] {
+            assert!(remote.browser_sdp.contains(group), "{group}");
+        }
+        let answered = answer_twice(&folded, false).await.unwrap();
+        assert!(answered.teams_answer.contains("x-multi-stream:2"));
+    }
+
     /// Answers `OFFER` with the camera on, then `re_offer` on the same peer.
     async fn answer_twice(re_offer: &str, hold: bool) -> Result<Answered> {
         let factory = devices::shared_factory();
