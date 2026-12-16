@@ -6,7 +6,7 @@
 //! `VK_LOADER_DRIVERS_DISABLE`. That is done only when the chip sleeps at that moment, so nothing
 //! draws on it, has no screen, and a Vulkan driver for the chip with the screen is installed. Any
 //! other computer keeps all its drivers. Should that driver not support the chip after all, GPUI
-//! draws with OpenGL.
+//! draws with OpenGL or in software.
 //! Two chips of one vendor share a driver, so they are left alone too.
 //!
 //! The variable is for the app and its hidden browser only: links, files and agents the user opens

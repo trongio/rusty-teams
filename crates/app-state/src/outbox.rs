@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chatsvc::ams::AmsImage;
 use chrono::{DateTime, SubsecRound, Utc};
 use gpui_kit::Context;
 use serde_json::{Value, json};
 use store::{MessageRecord, OutboxRecord, OutboxState, OutboxTarget, Store, plain_text};
-use teams_core::{LinkPreview, QuoteInfo, quote_html};
+use teams_core::{HostedImage, LinkPreview, QuoteInfo, quote_html};
 use uuid::Uuid;
 
 use crate::app_state::{AppEvent, AppState};
@@ -279,26 +280,35 @@ fn ensure_personal_sendable(target: OutboxTarget) -> teams_core::Result<()> {
     Ok(())
 }
 
-/// The message body with each inline image uploaded and linked the way Teams does.
-async fn personal_body_html(
+/// The message body with each inline image uploaded and linked the way Teams does. `uploaded`
+/// keeps what is up already, so another attempt goes on after it.
+async fn personal_body_html<Upload>(
+    outgoing: &Outgoing,
+    uploaded: &mut Vec<AmsImage>,
+    upload: impl Fn(HostedImage) -> Upload,
+) -> teams_core::Result<String>
+where
+    Upload: Future<Output = teams_core::Result<AmsImage>>,
+{
+    for image in outgoing.extras().images.into_iter().skip(uploaded.len()) {
+        uploaded.push(upload(image).await?);
+    }
+    Ok(teams_core::with_ams_images(&outgoing.html(), uploaded))
+}
+
+async fn upload_personal_image(
     session: &session::Session,
     conversation_id: &str,
-    outgoing: &Outgoing,
-) -> teams_core::Result<String> {
-    let mut uploaded = Vec::new();
-    for image in &outgoing.extras().images {
-        uploaded.push(
-            chatsvc::personal::upload_image(
-                session,
-                conversation_id,
-                &image.bytes,
-                &teams_core::image_file_name(image),
-            )
-            .await
-            .map_err(teams_core::Error::from)?,
-        );
-    }
-    Ok(teams_core::with_ams_images(&outgoing.html(), &uploaded))
+    image: HostedImage,
+) -> teams_core::Result<AmsImage> {
+    chatsvc::personal::upload_image(
+        session,
+        conversation_id,
+        &image.bytes,
+        &teams_core::image_file_name(&image),
+    )
+    .await
+    .map_err(teams_core::Error::from)
 }
 
 fn with_personal_quote(
@@ -366,10 +376,14 @@ async fn personal_attempt(
     store: &Store,
     record: &OutboxRecord,
     outgoing: &Outgoing,
+    uploaded: &mut Vec<AmsImage>,
     display_name: &str,
 ) -> teams_core::Result<Delivered> {
     ensure_personal_sendable(record.target)?;
-    let body = personal_body_html(session, &record.conversation_id, outgoing).await?;
+    let body = personal_body_html(outgoing, uploaded, |image| {
+        upload_personal_image(session, &record.conversation_id, image)
+    })
+    .await?;
     let html = with_personal_quote(store, record, outgoing, body);
     let properties = personal_message_properties(store, record, outgoing);
     let message_id = chatsvc::personal::post_html_message_with_properties(
@@ -417,7 +431,10 @@ pub async fn deliver_personal(
         last_error: None,
         created_at: Utc::now(),
     };
-    let body = personal_body_html(session, conversation_id, outgoing).await?;
+    let body = personal_body_html(outgoing, &mut Vec::new(), |image| {
+        upload_personal_image(session, conversation_id, image)
+    })
+    .await?;
     let html = with_personal_quote(store, &record, outgoing, body);
     let properties = personal_message_properties(store, &record, outgoing);
     let message_id = chatsvc::personal::post_html_message_with_properties(
@@ -489,6 +506,7 @@ async fn personal_resend(
     display_name: &str,
 ) -> Result<(), String> {
     let mut failure = String::new();
+    let mut uploaded = Vec::new();
     for attempt_number in 0..=RETRY_BACKOFF.len() {
         if let Some(delay) = attempt_number
             .checked_sub(1)
@@ -496,7 +514,17 @@ async fn personal_resend(
         {
             tokio::time::sleep(delay).await;
         }
-        match personal_attempt(session, messages, store, record, outgoing, display_name).await {
+        match personal_attempt(
+            session,
+            messages,
+            store,
+            record,
+            outgoing,
+            &mut uploaded,
+            display_name,
+        )
+        .await
+        {
             Ok(_) => return Ok(()),
             Err(error) if is_permanent(&error) => return Err(short_error(&error)),
             Err(error) => failure = short_error(&error),
@@ -611,13 +639,22 @@ impl AppState {
             let Ok(records) = store.sending_outbox() else {
                 return;
             };
-            let messages = chatsvc::personal::messages(&session);
             for (conversation_id, records) in saved_before(records, cutoff) {
-                for record in records {
-                    personal_resend_record(&session, &messages, &store, record, &display_name)
-                        .await;
-                    let _ = finished.send(conversation_id.clone());
-                }
+                let (session, store, display_name, finished) = (
+                    session.clone(),
+                    store.clone(),
+                    display_name.clone(),
+                    finished.clone(),
+                );
+                // One task per chat, so a slow image holds up only its own chat.
+                runtime::handle().spawn(async move {
+                    let messages = chatsvc::personal::messages(&session);
+                    for record in records {
+                        personal_resend_record(&session, &messages, &store, record, &display_name)
+                            .await;
+                        let _ = finished.send(conversation_id.clone());
+                    }
+                });
             }
         });
         self.watch_outbox_resend(finished_conversations, cx);
@@ -649,8 +686,11 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+    use gpui_kit::{Image, ImageFormat};
+    use teams_core::Draft;
 
     use super::*;
+    use crate::outgoing::{InlineImage, OutgoingImage, ReplyPreview};
 
     fn message(sender: &str, second: u32, html: &str) -> MessageRecord {
         MessageRecord {
@@ -677,6 +717,66 @@ mod tests {
             last_error: None,
             created_at: sent_at(second),
         }
+    }
+
+    /// Two pasted images in the text "a ￼ b ￼", as a reply.
+    fn reply_with_images() -> Outgoing {
+        let image = |bytes: Vec<u8>| {
+            OutgoingImage::Inline(InlineImage {
+                name: "shot.png".to_owned(),
+                image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+                dimensions: None,
+            })
+        };
+        Outgoing {
+            draft: Draft::plain("a \u{FFFC} b \u{FFFC}"),
+            subject: None,
+            mentions: Vec::new(),
+            reply: Some(ReplyPreview {
+                message_id: "1".to_owned(),
+                author: "Ada".to_owned(),
+                excerpt: "earlier".to_owned(),
+            }),
+            edit: None,
+            images: vec![image(vec![1]), image(vec![2])],
+            files: Vec::new(),
+            link_preview: None,
+            importance: Default::default(),
+            banner: None,
+        }
+    }
+
+    fn ams(id: &str) -> AmsImage {
+        AmsImage {
+            object_id: id.to_owned(),
+            url: format!("https://ams.example/{id}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn another_attempt_goes_on_after_the_images_already_uploaded() {
+        let outgoing = reply_with_images();
+        let mut uploaded = Vec::new();
+        let first = personal_body_html(&outgoing, &mut uploaded, |image| async move {
+            match image.bytes.as_slice() {
+                [1] => Ok(ams("one")),
+                _ => Err(teams_core::Error::Unsupported("offline")),
+            }
+        })
+        .await;
+        assert!(first.is_err());
+        let body = personal_body_html(&outgoing, &mut uploaded, |image| async move {
+            assert_eq!(image.bytes.as_slice(), [2], "the first image is up already");
+            Ok(ams("two"))
+        })
+        .await
+        .unwrap();
+        assert!(!body.contains("hostedContents"));
+        let (one, two) = (body.find("ams.example/one"), body.find("ams.example/two"));
+        assert!(one.is_some() && one < two, "{body}");
+        let store = Store::open_in_memory().unwrap();
+        let html = with_personal_quote(&store, &sending("a", "a", 0), &outgoing, body.clone());
+        assert!(html.ends_with(&body) && html.contains("earlier"));
     }
 
     #[test]
