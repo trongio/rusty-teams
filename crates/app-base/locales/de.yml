@@ -1236,6 +1236,7 @@ auth:
     placeholder: E-Mail-Adresse
     continue: Weiter
     checking: Wird geprüft…
+    work_refused: "Arbeits- und Schulkonten funktionieren in dieser Version noch nicht. Gib die E-Mail-Adresse eines persönlichen Microsoft-Kontos ein."
 shell:
   settings_and_more: Einstellungen und mehr
   search_hint: Chats, Personen und Kanäle durchsuchen

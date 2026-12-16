@@ -734,6 +734,7 @@ auth:
     placeholder: Indirizzo di posta elettronica
     continue: Continua
     checking: Verifica in corso…
+    work_refused: "Gli account aziendali e dell'istituto di istruzione non funzionano ancora in questa versione. Immetti l'indirizzo di posta elettronica di un account Microsoft personale."
 shell:
   settings_and_more: Impostazioni e altro
   search_hint: Cerca chat, persone e canali

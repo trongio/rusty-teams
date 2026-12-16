@@ -56,13 +56,14 @@ impl AccountSession {
         } else if arguments.endpoint.is_some() {
             app_base::account_context::load_or_assume_work_for_external_endpoint(&account)
         } else {
-            match app_base::account_context::load_or_detect_existing(&account) {
-                Some(account_context) => account_context,
-                None => {
+            // A work account of an earlier version cannot sign in without its browser page, so it
+            // is asked for again instead of waiting for a window that never opens.
+            app_base::account_context::load_or_detect_existing(&account)
+                .filter(|saved| saved.context == TeamsContext::Personal)
+                .unwrap_or_else(|| {
                     needs_email_prompt = true;
                     AccountContext::default()
-                }
-            }
+                })
         };
         let context = account_context.context;
         let mode = Mode {
@@ -152,38 +153,8 @@ impl AccountSession {
             return Arc::new(session::CdpTransport::new(endpoint));
         }
         let client = Arc::new(session::msal::MsalClient::new().expect("MSAL client"));
-        if self.context == TeamsContext::Personal {
-            let personal =
-                session::PersonalClient::new(self.account.name()).expect("personal client");
-            return Arc::new(session::NativeMsalTransport::for_personal(client, personal));
-        }
-        let account_key = self.account.name().unwrap_or("default");
-        let credential = session::msal_store::load_refresh_token(account_key)
-            .ok()
-            .flatten()
-            .map(|entry| session::msal::RefreshCredential {
-                refresh_token: entry.refresh_token,
-                client_id: entry.client_id,
-                home_tenant: entry.home_tenant,
-            });
-        let transport = if let Some(credential) = credential {
-            eprintln!("msal: loaded stored credential for {account_key}");
-            Arc::new(session::NativeMsalTransport::with_credential(
-                client, credential,
-            ))
-        } else {
-            eprintln!("msal: no stored credential for {account_key}, login required");
-            let transport = Arc::new(session::NativeMsalTransport::new(client));
-            let t = transport.clone();
-            let key = account_key.to_owned();
-            app_base::runtime::handle().spawn(async move {
-                if let Err(e) = run_msal_login(&t, &key).await {
-                    eprintln!("msal: login failed: {e}");
-                }
-            });
-            transport
-        };
-        transport
+        let personal = session::PersonalClient::new(self.account.name()).expect("personal client");
+        Arc::new(session::NativeMsalTransport::for_personal(client, personal))
     }
 
     /// Unregisters the session's presence endpoint when the app quits.
@@ -238,48 +209,6 @@ pub(crate) fn data_path(account: &Account, name: &str) -> PathBuf {
         .data_local_dir()
         .map(|folder| folder.join(name))
         .unwrap_or_else(|| PathBuf::from(name))
-}
-
-async fn run_msal_login(
-    transport: &session::NativeMsalTransport,
-    account_key: &str,
-) -> Result<(), String> {
-    let discovery = session::msal_config::ConfigDiscovery::new()
-        .ok_or_else(|| "failed to create config discovery client".to_string())?;
-    eprintln!("msal: discovering config…");
-    let config = discovery.discover().await?;
-    eprintln!("msal: discovered client_id={}", &config.client_id);
-
-    let result = session::msal_login::login(transport.msal_client(), &config).await?;
-    eprintln!("msal: login succeeded");
-
-    let credential = session::msal::RefreshCredential {
-        refresh_token: result
-            .grant
-            .refresh_token
-            .clone()
-            .ok_or_else(|| "no refresh token in login response".to_string())?,
-        client_id: config.client_id.clone(),
-        home_tenant: result.tenant.clone().unwrap_or_default(),
-    };
-
-    let entry = session::msal_store::RefreshTokenEntry {
-        refresh_token: credential.refresh_token.clone(),
-        home_tenant: credential.home_tenant.clone(),
-        client_id: credential.client_id.clone(),
-        issued_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    };
-    session::msal_store::store_refresh_token_async(account_key.to_owned(), entry)
-        .await
-        .map_err(|e| format!("failed to store refresh token: {e}"))?;
-    eprintln!("msal: stored credential for {account_key}");
-
-    transport.set_credential(credential).await;
-    eprintln!("msal: credential set on transport, backend should connect");
-    Ok(())
 }
 
 pub(crate) fn open_store(path: &Path) -> Store {

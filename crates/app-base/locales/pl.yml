@@ -734,6 +734,7 @@ auth:
     placeholder: Adres e-mail
     continue: Dalej
     checking: Sprawdzanie…
+    work_refused: "Konta służbowe i szkolne nie działają jeszcze w tej wersji. Podaj adres e-mail osobistego konta Microsoft."
 shell:
   settings_and_more: Ustawienia i nie tylko
   search_hint: Szukaj czatów, osób i kanałów

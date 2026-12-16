@@ -181,6 +181,8 @@ pub struct AppState {
     pub connection: ConnectionState,
     pub browser_sign_in: BrowserSignInState,
     pub sign_in_host: Option<String>,
+    /// The email prompt says that this build does not sign in work or school accounts.
+    pub work_account_refused: bool,
     pub personal_sign_in: Option<(Arc<session::PersonalClient>, session::PersonalSignIn)>,
     pub live: LiveState,
     pub last_sync: Option<DateTime<Utc>>,
@@ -463,6 +465,7 @@ impl AppState {
             },
             browser_sign_in: BrowserSignInState::Idle,
             sign_in_host: None,
+            work_account_refused: false,
             personal_sign_in: None,
             live: LiveState::Off,
             last_sync: None,
@@ -2315,12 +2318,13 @@ impl AppState {
 
     /// Cold-start email prompt (ADR 0031): classifies `email` via
     /// `GetUserRealm.srf` and relaunches onto the right path. A lookup failure (offline, DNS)
-    /// lands on Work, same as an `Unknown` answer — the web client falls back the same way.
+    /// starts the personal path, same as an `Unknown` answer.
     pub fn submit_cold_start_email(&mut self, email: String, cx: &mut Context<Self>) {
         let email = email.trim().to_owned();
         if email.is_empty() {
             return;
         }
+        self.work_account_refused = false;
         cx.spawn(async move |this, cx| {
             // reqwest needs a Tokio runtime; GPUI's executor only waits for the result.
             let lookup_email = email.clone();
@@ -2347,11 +2351,14 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         match realm {
-            session::RealmKind::Personal => {
+            session::RealmKind::Personal | session::RealmKind::Unknown => {
                 app_base::account_context::adopt_personal(&self.account, email.to_owned());
             }
-            session::RealmKind::Work | session::RealmKind::Unknown => {
-                app_base::account_context::adopt_work(&self.account, email.to_owned());
+            // Work accounts have no sign-in without a browser page yet.
+            session::RealmKind::Work => {
+                self.work_account_refused = true;
+                cx.notify();
+                return;
             }
         }
         self.relaunch_process(cx, "cold start email");

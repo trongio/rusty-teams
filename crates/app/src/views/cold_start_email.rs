@@ -25,7 +25,7 @@ pub struct ColdStartEmailPrompt {
     app: Entity<AppState>,
     input: Entity<InputState>,
     checking: bool,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl ColdStartEmailPrompt {
@@ -33,12 +33,18 @@ impl ColdStartEmailPrompt {
         let input = cx
             .new(|cx| InputState::new(window, cx).placeholder(tr("auth.email_prompt.placeholder")));
         input.update(cx, |state, cx| state.focus(window, cx));
-        let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
+        let typed = cx.subscribe_in(&input, window, Self::on_input_event);
+        let refused = cx.observe(&app, |this, app, cx| {
+            if this.checking && app.read(cx).work_account_refused {
+                this.checking = false;
+                cx.notify();
+            }
+        });
         ColdStartEmailPrompt {
             app,
             input,
             checking: false,
-            _subscription: subscription,
+            _subscriptions: [typed, refused],
         }
     }
 
@@ -72,7 +78,7 @@ impl ColdStartEmailPrompt {
         cx.notify();
         self.app
             .update(cx, |state, cx| state.submit_cold_start_email(email, cx));
-        // The app relaunches once the realm lookup finishes; nothing more to drive here.
+        // The app relaunches once the realm lookup finishes, or a work account is refused.
     }
 }
 
@@ -105,7 +111,10 @@ impl Render for ColdStartEmailPrompt {
                     .text_size(px(13.))
                     .text_color(theme::text_muted())
                     .max_w(px(FORM_WIDTH))
-                    .child(tr("auth.email_prompt.hint")),
+                    .child(tr(match self.app.read(cx).work_account_refused {
+                        true => "auth.email_prompt.work_refused",
+                        false => "auth.email_prompt.hint",
+                    })),
             )
             .child(
                 div()

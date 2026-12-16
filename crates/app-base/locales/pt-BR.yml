@@ -728,6 +728,7 @@ auth:
     placeholder: Endereço de e-mail
     continue: Continuar
     checking: Verificando…
+    work_refused: "Contas corporativas e de estudante ainda não funcionam nesta versão. Digite o e-mail de uma conta pessoal da Microsoft."
 shell:
   settings_and_more: Configurações e mais
 status_menu:

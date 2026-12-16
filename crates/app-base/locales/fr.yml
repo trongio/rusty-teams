@@ -1213,15 +1213,16 @@ auth:
     live_unavailable: Mises à jour en direct indisponibles
     last_synced: "Dernière synchronisation %{time}"
     sign_in_page: "Page de connexion : %{host}"
-    device_code: "Connexion requise. Saisis le code %{code} sur %{page}"
+    device_code: "Connexion requise. Saisissez le code %{code} sur %{page}"
     device_code_action: "Copier le code et ouvrir la page"
-    device_code_stopped: "Connexion interrompue. Choisis Se connecter pour obtenir un nouveau code"
+    device_code_stopped: "Connexion interrompue. Choisissez Se connecter pour obtenir un nouveau code"
   email_prompt:
     title: Se connecter à Teams
     hint: "Saisissez votre adresse e-mail pour que l'application distingue un compte professionnel ou scolaire d'un compte personnel."
     placeholder: Adresse e-mail
     continue: Continuer
     checking: Vérification…
+    work_refused: "Les comptes professionnels et scolaires ne fonctionnent pas encore dans cette version. Saisissez l'adresse e-mail d'un compte Microsoft personnel."
 shell:
   settings_and_more: Paramètres et plus
   search_hint: Rechercher des conversations, des personnes et des canaux

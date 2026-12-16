@@ -20,6 +20,8 @@ pub enum RealmKind {
 struct UserRealmResponse {
     #[serde(rename = "NameSpaceType")]
     name_space_type: Option<String>,
+    #[serde(rename = "DomainName")]
+    domain_name: Option<String>,
     #[serde(rename = "ConsumerDomain")]
     consumer_domain: Option<bool>,
 }
@@ -33,7 +35,7 @@ pub(crate) fn user_realm_url(email: &str) -> String {
 
 /// Asks Microsoft whether `email` is a work/school or a consumer account, before any browser
 /// profile opens (ADR 0031). Network and parse failures both come back as [`RealmKind::Unknown`]
-/// so a custom domain still falls back to starting on the Work path.
+/// so a custom domain can still start on the personal path.
 pub async fn lookup_realm(email: &str) -> Result<RealmKind, String> {
     crate::ensure_crypto_provider();
     let client = reqwest::Client::builder()
@@ -54,7 +56,12 @@ pub fn classify_realm_json(body: &str) -> RealmKind {
     let Ok(parsed) = serde_json::from_str::<UserRealmResponse>(body) else {
         return RealmKind::Unknown;
     };
-    if parsed.consumer_domain == Some(true) {
+    // Consumer addresses, gmail.com ones included, are answered as federated with live.com.
+    let consumer = parsed
+        .domain_name
+        .as_deref()
+        .is_some_and(|domain| domain.eq_ignore_ascii_case("live.com"));
+    if consumer || parsed.consumer_domain == Some(true) {
         return RealmKind::Personal;
     }
     match parsed.name_space_type.as_deref() {
@@ -71,6 +78,15 @@ mod tests {
     fn outlook_is_personal() {
         let body = r#"{"NameSpaceType":"Federated","ConsumerDomain":true,"Login":"a@outlook.com"}"#;
         assert_eq!(classify_realm_json(body), RealmKind::Personal);
+    }
+
+    #[test]
+    fn an_address_federated_with_live_com_is_personal() {
+        let body = r#"{"NameSpaceType":"Federated","DomainName":"live.com","State":3,"Login":"a@gmail.com"}"#;
+        assert_eq!(classify_realm_json(body), RealmKind::Personal);
+        let body =
+            r#"{"NameSpaceType":"Federated","DomainName":"contoso.com","Login":"a@contoso.com"}"#;
+        assert_eq!(classify_realm_json(body), RealmKind::Work);
     }
 
     #[test]
