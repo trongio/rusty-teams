@@ -14,10 +14,10 @@ release: 1
 section: net
 priority: optional
 maintainer: ${RUSTY_TEAMS_MAINTAINER}
-homepage: https://github.com/danieldaeschle/rusty-teams
+homepage: https://github.com/trongio/rusty-teams
 license: MIT
 description: |-
-  A fast, native Microsoft Teams chat client.
+  A fast, native Microsoft Teams chat client (unofficial build of a fork).
   Chats, channels, meetings and calls with video and screen sharing, desktop
   notifications and a tray icon. For personal Microsoft accounts. Signs in with a
   code on Microsoft's page and never sees the password.
