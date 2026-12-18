@@ -200,10 +200,11 @@ impl AppState {
         cx.notify();
     }
 
-    /// What the app bar takes from the window's width; hidden, the islands keep their margin.
-    pub fn rail_width(&self) -> f32 {
+    /// What the app bar takes from the window's width. Hidden by the setting, or folded into the
+    /// title bar in a narrow window, the islands keep only their margin.
+    pub fn rail_width(&self, window_width: f32) -> f32 {
         if self.show_rail {
-            app_ui_kit::layout::RAIL_WIDTH
+            app_ui_kit::layout::rail_space(window_width)
         } else {
             app_ui_kit::layout::ISLAND_GAP
         }

@@ -10,10 +10,42 @@ pub(super) enum PeerEvent {
 
 pub(super) struct PeerSession {
     pub(super) peer: PeerConnection,
+    // Moves with the peer on promotion. Only its latest answer owns controls.
+    pub(super) answer_ack: Option<String>,
+    #[cfg(test)]
+    pub(super) scripted_state: Option<PeerConnectionState>,
     pub(super) held_camera_mid: Option<String>,
     pub(super) events: mpsc::UnboundedReceiver<PeerEvent>,
-    pub(super) _data_channel: Option<DataChannel>,
+    pub(super) data_channel: Option<DataChannel>,
     pub(super) gathered: Gathered,
+}
+
+impl PeerSession {
+    pub(super) fn note_answer(
+        &mut self,
+        tag: Option<String>,
+        response: &Result<serde_json::Value>,
+    ) {
+        // A rejection leaves the previous answer in force. A lost transport
+        // response is different: Teams may still acknowledge the new answer.
+        if !matches!(response, Err(Error::Signaling(_))) {
+            self.answer_ack = tag;
+        }
+    }
+
+    pub(super) fn acknowledge(&mut self, tag: &str) -> bool {
+        self.answer_ack
+            .take_if(|expected| expected == tag)
+            .is_some()
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        #[cfg(test)]
+        if let Some(state) = self.scripted_state {
+            return state == PeerConnectionState::Connected;
+        }
+        self.peer.connection_state() == PeerConnectionState::Connected
+    }
 }
 
 #[derive(Clone, Default)]
@@ -215,9 +247,12 @@ pub(super) fn open_peer(
     })));
     Ok(PeerSession {
         peer,
+        answer_ack: None,
+        #[cfg(test)]
+        scripted_state: None,
         held_camera_mid: None,
         events,
-        _data_channel: data_channel,
+        data_channel,
         gathered,
     })
 }
@@ -356,7 +391,7 @@ pub(super) async fn create_offer(
         CAMERA_MID,
         Some(ONE_TO_ONE_SHARE_MID),
         RemoteSends::default(),
-        &offer.to_string(),
+        &crate::sdp::with_teams_red_payload(&offer.to_string()),
     );
     let description = parse_sdp(&browser_offer, SdpType::Offer)?;
     peer.set_local_description(description)
@@ -731,7 +766,7 @@ pub(super) async fn build_same_peer_offer(
         })
         .await
         .map_err(|error| Error::Webrtc(error.to_string()))?;
-    let offer_text = offer.to_string();
+    let offer_text = crate::sdp::with_teams_red_payload(&offer.to_string());
     let share_mid = own_share_mid.or_else(|| share_mid_in(&offer_text));
     let remote = RemoteSends::of(peer, camera_mid, share_mid.as_deref(), held_camera_mid);
     let text = directions_for(
@@ -1866,13 +1901,69 @@ mod re_offer_tests {
             mixer_share_description(&call.local_video),
             MediaDescription::share_line(&mid, true)
         );
+        assert_eq!(
+            mixer_share_update(&call.local_video),
+            Some(MediaDescription::share_line(&mid, true))
+        );
         call.assert_sharing("mixer answer");
         call.local_video.stop_share();
         assert_eq!(
             mixer_share_description(&call.local_video),
-            MediaDescription::share_line(mid, false)
+            MediaDescription::share_line(&mid, false)
+        );
+        assert_eq!(
+            mixer_share_update(&call.local_video),
+            Some(MediaDescription::share_line(mid, false))
         );
         call.peer.close();
+    }
+
+    #[tokio::test]
+    async fn a_share_on_the_mixers_receive_only_share_line_is_not_described() {
+        let factory = devices::shared_factory();
+        let peer = factory
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        let answered = answer_offer_with(
+            &peer,
+            None,
+            &with_second_video_line(OFFER),
+            AnswerVideo::Receive,
+            None,
+            None,
+            false,
+            None,
+            true,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let lines = video_lines_from_answer(&peer, &answered).unwrap();
+        let mixer_share = lines
+            .share
+            .as_ref()
+            .expect("the offered share line is bound");
+        assert!(!crate::video_send::line_sends(mixer_share));
+        let (handle, control) = crate::control::call_channel();
+        let mut local_video = crate::video_send::LocalVideo::new(
+            &factory,
+            crate::video_send::VideoMode::Pattern,
+            handle.video.clone(),
+            control.updates(),
+        );
+        local_video.set_lines(lines).unwrap();
+        local_video
+            .start_share(&crate::screen::ShareSource {
+                id: 1,
+                kind: crate::screen::ShareKind::Screen,
+                title: "Synthetic screen".into(),
+            })
+            .unwrap();
+        assert!(local_video.share_live());
+        assert!(!local_video.share_sending());
+        assert_eq!(mixer_share_update(&local_video), None);
+        peer.close();
     }
 
     #[tokio::test]

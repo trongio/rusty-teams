@@ -5,9 +5,7 @@ use tokio::sync::Mutex;
 use super::setup::{DriveState, DriveStep};
 use super::*;
 
-const MAX_RENEGOTIATION_DUMPS: u32 = 20;
-
-fn report_stopped_share(
+pub(super) fn report_stopped_share(
     s: &mut DriveState,
     options: &CallOptions,
     live: &Live,
@@ -73,10 +71,29 @@ pub(super) async fn promote_escalation(
     {
         control.defer(CallCommand::StartPortalShare(kind));
     }
-    if s.next.as_ref().is_some_and(|pending| {
-        pending.connected && (pending.offered.is_some() || pending.retargeted)
-    }) && let Some(pending) = s.next.take()
+    if let Some(pending) = &s.next
+        && pending.connected
+        && (pending.offered.is_some() || pending.retargeted)
+        && (!pending.recovery || pending.session.connected())
     {
+        // Both event queues can be ready in the same select! turn. The original's
+        // Connected notification may still be queued when the replacement wins.
+        if pending.recovery {
+            if s.current.connected() {
+                original_recovered(s, timeline, control, state);
+                return Ok(DriveStep::Next);
+            }
+            if s.reconnect_deadline.is_some_and(|at| at <= Instant::now()) {
+                let detail = "media recovery timed out";
+                timeline.record("callback recovery", detail);
+                inner.record_recovery(detail);
+                return media_ticks::on_reconnect_timeout(
+                    s, inner, options, timeline, recording, live, control, state, report,
+                )
+                .await;
+            }
+        }
+        let pending = s.next.take().expect("connected peer ready for promotion");
         timeline.record(
             "escalation",
             "new peer connection connected, old one dropped",
@@ -94,6 +111,19 @@ pub(super) async fn promote_escalation(
         // while the camera/share capture threads still feed the old track.
         s.local_video.clear_lines();
         replace_leg_media_links(&mut s.media_links, &pending.leg_links);
+        if let (Some(sdp), Some(media)) = (&pending.recovery_answer, &pending.offered) {
+            negotiate_video(
+                &mut s.video,
+                &s.signaling,
+                control,
+                timeline,
+                sdp,
+                media,
+                true,
+                &s.media_links,
+                &s.roster,
+            );
+        }
         let leg_names = pending
             .leg_links
             .keys()
@@ -124,6 +154,7 @@ pub(super) async fn promote_escalation(
         old.peer.close();
         s.restart_requested = false;
         s.restart_attempted = false;
+        s.restart_at = None;
         s.reconnect_deadline = None;
         if s.callee_gate.media_connected() {
             advance(state, CallSignal::MediaConnected, control);
@@ -174,6 +205,9 @@ pub(super) async fn promote_escalation(
             if let Err(error) = s.local_video.set_lines(media.video.clone()) {
                 timeline.record("video lines not attached", error.to_string());
             }
+            if s.share_carry != ShareCarry::Idle {
+                stop_carried_share(s, options, live, control, timeline);
+            }
             tell_bound_camera(
                 &s.remote,
                 &s.media_links,
@@ -194,7 +228,15 @@ pub(super) async fn promote_escalation(
             s.layout = Layout::Conference;
             s.layout_plan = answered.remote.plan();
             match video_lines_from_answer(&s.current.peer, &answered) {
-                Some(lines) => {
+                Some(mut lines) => {
+                    s.share_carry = if s.local_video.share_live()
+                        && !lines.share.as_ref().is_some_and(line_sends)
+                    {
+                        lines.share = None;
+                        s.share_carry.lost_line(Instant::now())
+                    } else {
+                        ShareCarry::Idle
+                    };
                     if let Err(error) = s.local_video.set_lines(lines) {
                         timeline.record("video lines not attached", error.to_string());
                     }
@@ -205,6 +247,9 @@ pub(super) async fn promote_escalation(
                         "video lines not attached",
                         "no transceiver for the answered camera line",
                     );
+                    if s.local_video.share_live() {
+                        s.share_carry = s.share_carry.lost_line(Instant::now());
+                    }
                 }
             }
             negotiate_video_lines(
@@ -262,117 +307,6 @@ pub(super) async fn promote_escalation(
     Ok(DriveStep::Stay)
 }
 
-/// Follows everything that depends on who is in the call and what they send.
-pub(super) async fn on_roster_change(
-    s: &mut DriveState,
-    timeline: &Timeline,
-    live: &mut Live,
-    control: &mut CallControl,
-    state: &mut CallState,
-    report: &mut CallReport,
-) -> DriveStep {
-    let entries = s.roster.entries();
-    if let Some(line) = s.roster_report.line(&s.roster, &s.own_mri) {
-        timeline.record("roster", line);
-    }
-    control.send(CallUpdate::Roster(entries));
-    let own_server_muted = s
-        .roster
-        .members()
-        .iter()
-        .any(|member| member.mri == s.own_mri && member.server_muted);
-    let decision = sync_server_mute(own_server_muted, s.muted, s.server_mute_cleared);
-    s.server_mute_cleared = decision.cleared;
-    if decision.silence_without_signal
-        && let Some(audio) = live.audio.as_ref()
-    {
-        silence_for_server_mute(audio, s.software_audio.as_ref(), control);
-        s.muted = true;
-    }
-    if s.is_echo
-        && s.echo_watch
-            .bot_left(s.roster.members().iter().map(|member| member.mri.as_str()))
-    {
-        timeline.record("echo bot left", "test call ends like in Teams");
-        advance(state, CallSignal::RemoteEnd(EndKind::Normal), control);
-        return DriveStep::Stop;
-    }
-    if s.callee_gate.is_waiting()
-        && roster_has_callee(
-            s.roster.members().iter().map(|member| member.mri.as_str()),
-            &s.own_mri,
-        )
-    {
-        s.outgoing_deadline = None;
-        if s.callee_gate.callee_joined() {
-            advance(state, CallSignal::MediaConnected, control);
-        }
-    }
-    let own_streams = s.roster.stream_summaries(&s.own_mri);
-    if own_streams != report.own_streams {
-        timeline.record("own media streams", own_streams.join("; "));
-        report.own_streams = own_streams;
-    }
-    send_receive_change(control, s.video.reselect(&s.roster));
-    if let Some(replacement) = s.roster.transfer_replacement(&s.own_mri)
-        && s.sent_replacement.as_ref() != Some(&replacement)
-    {
-        s.sent_replacement = Some(replacement.clone());
-        control.send(CallUpdate::ReplacementLink(replacement));
-    }
-    if let Some(in_lobby) = s.roster.is_in_lobby(&s.own_mri)
-        && in_lobby != s.lobby
-    {
-        s.lobby = in_lobby;
-        control.send(CallUpdate::Lobby(s.lobby));
-    }
-    if s.roster.caption_bot().is_some() {
-        s.bot_pending = false;
-    }
-    let audio_only = s
-        .roster
-        .caption_bot()
-        .is_some_and(|bot| bot.recording && bot.audio_only);
-    if audio_only != s.recording_audio_only {
-        s.recording_audio_only = audio_only;
-        control.send(CallUpdate::RecordingAudioOnly(audio_only));
-    }
-    if s.caption_flow.wanted() {
-        run_bot_steps(
-            BotJob::Captions,
-            &mut s.caption_flow,
-            &s.roster,
-            &s.remote,
-            &s.links,
-            s.meeting_chat.as_deref(),
-            &RecordingPlan::default(),
-            &mut s.bot_pending,
-            control,
-            timeline,
-        )
-        .await;
-        if s.caption_flow.on() {
-            s.caption_deadline = None;
-        }
-    }
-    if s.recording_flow.wanted() {
-        run_bot_steps(
-            BotJob::Recording,
-            &mut s.recording_flow,
-            &s.roster,
-            &s.remote,
-            &s.links,
-            s.meeting_chat.as_deref(),
-            &s.recording_plan,
-            &mut s.bot_pending,
-            control,
-            timeline,
-        )
-        .await;
-    }
-    DriveStep::Stay
-}
-
 #[allow(unused_variables, unreachable_code, clippy::too_many_arguments)]
 pub(super) async fn on_callback(
     s: &mut DriveState,
@@ -384,9 +318,14 @@ pub(super) async fn on_callback(
     control: &mut CallControl,
     state: &mut CallState,
     report: &mut CallReport,
-    callback: TrouterCallback,
+    incoming: Incoming,
+    recovery: &mut recovery::Recovery,
 ) -> Result<DriveStep> {
-    match handle_callback(&callback, timeline) {
+    let (event, path, snapshot) = match incoming {
+        Incoming::Push(callback) => (handle_callback(&callback, timeline), callback.path, false),
+        Incoming::Snapshot(body) => (Ok(CallEvent::RosterUpdate(body)), String::new(), true),
+    };
+    match event {
         Ok(CallEvent::Acceptance(acceptance)) => {
             if !acceptance.from_mixer
                 && let Some(accepted_by) = &acceptance.accepted_by
@@ -559,7 +498,7 @@ pub(super) async fn on_callback(
         }
         Ok(CallEvent::MediaAnswer(answer))
             if s.glare_resend.as_ref().is_some_and(|resend| {
-                !resend.reply_tags.is_empty() && answers_offer(&callback.path, &resend.reply_tags)
+                !resend.reply_tags.is_empty() && answers_offer(&path, &resend.reply_tags)
             }) =>
         {
             if let Some(url) = answer.links.get("mediaAcknowledgement") {
@@ -580,10 +519,10 @@ pub(super) async fn on_callback(
             let belongs = s
                 .same_peer
                 .as_ref()
-                .is_some_and(|pending| answers_offer(&callback.path, &pending.reply_tags))
+                .is_some_and(|pending| answers_offer(&path, &pending.reply_tags))
                 || s.next
                     .as_ref()
-                    .is_some_and(|pending| answers_offer(&callback.path, &pending.reply_tags));
+                    .is_some_and(|pending| answers_offer(&path, &pending.reply_tags));
             if (s.same_peer.is_some() || s.next.is_some()) && !belongs {
                 timeline.record(
                     "media answer ignored",
@@ -745,9 +684,17 @@ pub(super) async fn on_callback(
                     Ok(()) => {
                         if let Some(pending) = s.next.as_mut() {
                             pending.leg_links.extend(answer.links.clone());
+                            // Until promotion the original can still recover. Keep its
+                            // video subscriptions and renegotiation URL intact.
+                            if pending.recovery {
+                                pending.recovery_answer = Some(answer.sdp.clone());
+                            }
                         }
-                        if let Some(media) =
-                            s.next.as_ref().and_then(|pending| pending.offered.as_ref())
+                        if let Some(media) = s
+                            .next
+                            .as_ref()
+                            .filter(|pending| !pending.recovery)
+                            .and_then(|pending| pending.offered.as_ref())
                         {
                             s.media_links.extend(answer.links.clone());
                             negotiate_video(
@@ -773,8 +720,13 @@ pub(super) async fn on_callback(
                     Err(error) => {
                         s.negotiator.escalation_failed();
                         if let Some(pending) = s.next.take() {
-                            pending.session.peer.close();
+                            media_ticks::close_failed_peer(s, &pending);
+                            if pending.recovery {
+                                timeline.record("replacement answer rejected", error.to_string());
+                                return Ok(DriveStep::Next);
+                            }
                         }
+                        share_carry_failed(s, options, live, control, timeline);
                         if s.layout == Layout::OneToOne {
                             s.start_camera_pending = false;
                             drop_local_media(&mut s.local_video, control);
@@ -788,10 +740,17 @@ pub(super) async fn on_callback(
             }
         }
         Ok(CallEvent::MediaRenegotiation(renegotiation)) => {
-            s.renegotiations += 1;
-            if s.renegotiations <= MAX_RENEGOTIATION_DUMPS {
-                let name = format!("5-renegotiation-{:02}-teams-offer.sdp", s.renegotiations);
-                dump_sdp(options, &name, &renegotiation.sdp);
+            if matches!(s.share_carry, ShareCarry::Offered { .. })
+                && (renegotiation.new_offer || renegotiation.escalation)
+                && let Some(ours) = s.next.take_if(|pending| pending.offered.is_some())
+            {
+                ours.session.peer.close();
+                s.negotiator.escalation_failed();
+                share_carry_failed(s, options, live, control, timeline);
+                timeline.record(
+                    "share carry",
+                    "Teams offers a new peer, ours gives way and goes out after",
+                );
             }
             if !renegotiation.escalation
                 && !renegotiation.new_offer
@@ -854,10 +813,11 @@ pub(super) async fn on_callback(
                     )
                     .await
                     {
-                        Ok((session, answered)) => {
+                        Ok((mut session, answered)) => {
                             timeline.record_sdp("local answer", &answered.answer_sdp);
                             live.peers.push(session.peer.clone());
                             let sent = send_media_answer(
+                                &mut session,
                                 &s.remote,
                                 &s.links,
                                 &renegotiation.links,
@@ -880,6 +840,8 @@ pub(super) async fn on_callback(
                                 remote_audio: None,
                                 reply_tags: Vec::new(),
                                 deadline: Some(Instant::now() + NEXT_PEER_LIMIT),
+                                recovery: false,
+                                recovery_answer: None,
                                 connected: false,
                                 retargeted: false,
                             });
@@ -952,14 +914,15 @@ pub(super) async fn on_callback(
                     {
                         Ok(answered) => {
                             timeline.record_sdp("local answer", &answered.answer_sdp);
-                            if on_pending {
-                                if let Some(pending) = s.next.as_mut() {
-                                    pending.leg_links.extend(renegotiation.links.clone());
-                                }
-                            } else {
-                                s.media_links.extend(renegotiation.links.clone());
-                            }
+                            let (session, leg_links) =
+                                if let Some(pending) = s.next.as_mut().filter(|_| on_pending) {
+                                    (&mut pending.session, &mut pending.leg_links)
+                                } else {
+                                    (&mut s.current, &mut s.media_links)
+                                };
+                            leg_links.extend(renegotiation.links.clone());
                             let sent = send_media_answer(
+                                session,
                                 &s.remote,
                                 &s.links,
                                 &renegotiation.links,
@@ -968,23 +931,7 @@ pub(super) async fn on_callback(
                             )
                             .await;
                             if let Ok((extra, keys)) = &sent {
-                                if on_pending {
-                                    if let Some(pending) = s.next.as_mut() {
-                                        absorb_answered_links(
-                                            &mut pending.leg_links,
-                                            extra,
-                                            timeline,
-                                            keys,
-                                        );
-                                    }
-                                } else {
-                                    absorb_answered_links(
-                                        &mut s.media_links,
-                                        extra,
-                                        timeline,
-                                        keys,
-                                    );
-                                }
+                                absorb_answered_links(leg_links, extra, timeline, keys);
                             }
                             remember_share_mids(&mut s.layout_plan, &answered.remote);
                             if on_pending {
@@ -1134,11 +1081,115 @@ pub(super) async fn on_callback(
             }
         }
         Ok(CallEvent::RosterUpdate(body)) => {
-            if s.roster.apply(&body)
-                && let DriveStep::Stop =
-                    on_roster_change(s, timeline, live, control, state, report).await
-            {
-                return Ok(DriveStep::Stop);
+            if !snapshot && let Some(detail) = recovery.roster_push(&s.roster, &body) {
+                timeline.record("callback recovery", detail);
+                inner.record_recovery(detail);
+            }
+            let changed = if snapshot {
+                s.roster.apply_snapshot(&body)
+            } else {
+                s.roster.apply(&body)
+            };
+            if changed {
+                let entries = s.roster.entries();
+                if let Some(line) = s.roster_report.line(&s.roster, &s.own_mri) {
+                    timeline.record("roster", line);
+                }
+                control.send(CallUpdate::Roster(entries));
+                let own_server_muted = s
+                    .roster
+                    .members()
+                    .iter()
+                    .any(|member| member.mri == s.own_mri && member.server_muted);
+                let decision = sync_server_mute(own_server_muted, s.muted, s.server_mute_cleared);
+                s.server_mute_cleared = decision.cleared;
+                if decision.silence_without_signal
+                    && let Some(audio) = live.audio.as_ref()
+                {
+                    silence_for_server_mute(audio, s.software_audio.as_ref(), control);
+                    s.muted = true;
+                }
+                if s.is_echo
+                    && s.echo_watch
+                        .bot_left(s.roster.members().iter().map(|member| member.mri.as_str()))
+                {
+                    timeline.record("echo bot left", "test call ends like in Teams");
+                    advance(state, CallSignal::RemoteEnd(EndKind::Normal), control);
+                    return Ok(DriveStep::Stop);
+                }
+                if s.callee_gate.is_waiting()
+                    && roster_has_callee(
+                        s.roster.members().iter().map(|member| member.mri.as_str()),
+                        &s.own_mri,
+                    )
+                {
+                    s.outgoing_deadline = None;
+                    if s.callee_gate.callee_joined() {
+                        advance(state, CallSignal::MediaConnected, control);
+                    }
+                }
+                let own_streams = s.roster.stream_summaries(&s.own_mri);
+                if own_streams != report.own_streams {
+                    timeline.record("own media streams", own_streams.join("; "));
+                    report.own_streams = own_streams;
+                }
+                send_receive_change(control, s.video.reselect(&s.roster));
+                if let Some(replacement) = s.roster.transfer_replacement(&s.own_mri)
+                    && s.sent_replacement.as_ref() != Some(&replacement)
+                {
+                    s.sent_replacement = Some(replacement.clone());
+                    control.send(CallUpdate::ReplacementLink(replacement));
+                }
+                if let Some(in_lobby) = s.roster.is_in_lobby(&s.own_mri)
+                    && in_lobby != s.lobby
+                {
+                    s.lobby = in_lobby;
+                    control.send(CallUpdate::Lobby(s.lobby));
+                }
+                if s.roster.caption_bot().is_some() {
+                    s.bot_pending = false;
+                }
+                let audio_only = s
+                    .roster
+                    .caption_bot()
+                    .is_some_and(|bot| bot.recording && bot.audio_only);
+                if audio_only != s.recording_audio_only {
+                    s.recording_audio_only = audio_only;
+                    control.send(CallUpdate::RecordingAudioOnly(audio_only));
+                }
+                if s.caption_flow.wanted() {
+                    run_bot_steps(
+                        BotJob::Captions,
+                        &mut s.caption_flow,
+                        &s.roster,
+                        &s.remote,
+                        &s.links,
+                        s.meeting_chat.as_deref(),
+                        &RecordingPlan::default(),
+                        &mut s.bot_pending,
+                        control,
+                        timeline,
+                    )
+                    .await;
+                    if s.caption_flow.on() {
+                        s.caption_deadline = None;
+                    }
+                }
+                if s.recording_flow.wanted() {
+                    run_bot_steps(
+                        BotJob::Recording,
+                        &mut s.recording_flow,
+                        &s.roster,
+                        &s.remote,
+                        &s.links,
+                        s.meeting_chat.as_deref(),
+                        &s.recording_plan,
+                        &mut s.bot_pending,
+                        control,
+                        timeline,
+                    )
+                    .await;
+                }
             }
         }
         Ok(CallEvent::AddParticipantFailure(body)) => {
@@ -1266,7 +1317,7 @@ pub(super) async fn on_callback(
         }
         Ok(CallEvent::Rejection(_))
             if s.glare_resend.as_ref().is_some_and(|resend| {
-                !resend.reply_tags.is_empty() && answers_offer(&callback.path, &resend.reply_tags)
+                !resend.reply_tags.is_empty() && answers_offer(&path, &resend.reply_tags)
             }) =>
         {
             if let Some(resend) = s.glare_resend.as_mut() {
@@ -1277,11 +1328,11 @@ pub(super) async fn on_callback(
             if !s
                 .same_peer
                 .as_ref()
-                .is_some_and(|pending| answers_offer(&callback.path, &pending.reply_tags))
+                .is_some_and(|pending| answers_offer(&path, &pending.reply_tags))
                 && !s
                     .next
                     .as_ref()
-                    .is_some_and(|pending| answers_offer(&callback.path, &pending.reply_tags)) =>
+                    .is_some_and(|pending| answers_offer(&path, &pending.reply_tags)) =>
         {
             timeline.record(
                 "rejection ignored",
@@ -1312,8 +1363,13 @@ pub(super) async fn on_callback(
             }
             RejectedOffer::NewPeer => {
                 if let Some(pending) = s.next.take() {
-                    pending.session.peer.close();
+                    media_ticks::close_failed_peer(s, &pending);
+                    if pending.recovery {
+                        timeline.record("ICE restart", "replacement offer rejected");
+                        return Ok(DriveStep::Next);
+                    }
                 }
+                share_carry_failed(s, options, live, control, timeline);
                 if s.layout == Layout::OneToOne {
                     s.start_camera_pending = false;
                     drop_local_media(&mut s.local_video, control);
@@ -1329,14 +1385,13 @@ pub(super) async fn on_callback(
             RejectedOffer::None => {}
         },
         Ok(CallEvent::MediaAcknowledgement(ack)) => {
-            if let Some(pending) = s.next.as_mut() {
+            let tag = callback_tag(&path).unwrap_or_default();
+            if let Some(pending) = &mut s.next
+                && pending.session.acknowledge(&tag)
+            {
                 pending.leg_links.extend(ack.links);
-                if pending.answered.is_some() {
-                    // Server-initiated mixer leg switch sends mediaAcknowledgement
-                    // instead of retargetCompletion; switch as soon as ICE connects.
-                    pending.retargeted = true;
-                }
-            } else if !ack.links.is_empty() {
+                pending.retargeted = true;
+            } else if s.current.acknowledge(&tag) && !ack.links.is_empty() {
                 let old_request = s
                     .media_links
                     .get("applyChannelParameters")
@@ -1399,14 +1454,20 @@ pub(super) async fn on_callback(
         {
             if let Some(pending) = s.next.as_mut() {
                 pending.retargeted = true;
+            } else if s.share_carry.may_offer_early() {
+                carry_share_to_own_line(s, options, live, control, timeline).await;
             }
         }
         Ok(CallEvent::RetargetCompletion(body)) => {
             if body["retargetCompleted"]["code"].as_i64().is_some()
                 && let Some(pending) = s.next.take()
             {
-                pending.session.peer.close();
+                media_ticks::close_failed_peer(s, &pending);
                 s.negotiator.escalation_failed();
+                if pending.recovery {
+                    timeline.record("ICE restart", "replacement retarget rejected");
+                    return Ok(DriveStep::Next);
+                }
                 if s.share_pending.take().is_some() && s.local_video.drop_unstarted_portal() {
                     sync_software_audio(
                         &s.factory,
@@ -1437,6 +1498,7 @@ pub(super) async fn on_callback(
                     &mut s.local_video,
                     control,
                 );
+                share_carry_failed(s, options, live, control, timeline);
                 timeline.record(
                     "escalation failed",
                     "retarget rejected, staying on the old peer connection",
@@ -1570,14 +1632,13 @@ pub(super) async fn on_peer_event(
             timeline.record("PeerConnection state", format!("{connection:?}"));
             match connection {
                 PeerConnectionState::Connected => {
-                    if clear_restart_after_connected(
-                        &mut s.restart_requested,
-                        &mut s.restart_attempted,
-                        &mut s.reconnect_deadline,
-                    ) {
-                        timeline.record("ICE restart", "peer reconnected");
-                    }
-                    if s.callee_gate.media_connected() {
+                    if s.current.connected() {
+                        original_recovered(s, timeline, control, state);
+                    } else if s.callee_gate.media_connected()
+                        && matches!(state, CallState::Connecting)
+                    {
+                        // Record a short-lived first connection, but don't announce
+                        // a stale reconnect to the UI during an ongoing outage.
                         advance(state, CallSignal::MediaConnected, control);
                     }
                     if report.peer_connected_ms.is_none() {
@@ -1675,6 +1736,29 @@ pub(super) async fn on_peer_event(
     Ok(DriveStep::Stay)
 }
 
+pub(super) fn original_recovered(
+    s: &mut DriveState,
+    timeline: &Timeline,
+    control: &CallControl,
+    state: &mut CallState,
+) {
+    // A planned mixer switch is independent of the route change.
+    if let Some(pending) = s.next.take_if(|pending| pending.recovery) {
+        cancel_replacement(pending, &mut s.negotiator, timeline);
+    }
+    if clear_restart_after_connected(
+        &mut s.restart_requested,
+        &mut s.restart_attempted,
+        &mut s.reconnect_deadline,
+    ) {
+        timeline.record("ICE restart", "peer reconnected");
+    }
+    s.restart_at = None;
+    if s.callee_gate.media_connected() {
+        advance(state, CallSignal::MediaConnected, control);
+    }
+}
+
 fn on_peer_failed(
     restart_requested: &mut bool,
     restart_attempted: bool,
@@ -1687,7 +1771,7 @@ fn on_peer_failed(
     if state.started_at().is_some() {
         advance(state, CallSignal::MediaDisconnected, control);
         reconnect_deadline.get_or_insert(now + reconnect_window);
-        *restart_requested = !restart_attempted;
+        *restart_requested |= !restart_attempted;
         DriveStep::Stay
     } else {
         advance(state, CallSignal::MediaFailed, control);
@@ -1742,7 +1826,7 @@ mod tests {
         let first_deadline = reconnect_deadline.expect("first failure starts reconnect window");
         assert_eq!(first_deadline, first_failure + reconnect_window);
 
-        // restart_ice consumes the request and marks its one attempt before a later failure.
+        // restart_ice consumes the request and marks the attempt before a later failure.
         restart_requested = false;
         restart_attempted = true;
         let second_failure = first_failure + Duration::from_secs(5);
@@ -1850,7 +1934,11 @@ pub(super) async fn on_next_peer(
         PeerEvent::Connection(PeerConnectionState::Failed) => {
             s.negotiator.escalation_failed();
             if let Some(pending) = s.next.take() {
-                pending.session.peer.close();
+                media_ticks::close_failed_peer(s, &pending);
+                if pending.recovery {
+                    timeline.record("ICE restart", "replacement connection failed");
+                    return Ok(DriveStep::Next);
+                }
                 if s.share_pending.take().is_some() && s.local_video.drop_unstarted_portal() {
                     sync_software_audio(
                         &s.factory,
@@ -1881,6 +1969,7 @@ pub(super) async fn on_next_peer(
                     &mut s.local_video,
                     control,
                 );
+                share_carry_failed(s, options, live, control, timeline);
             }
             timeline.record(
                 "escalation failed",
@@ -1891,4 +1980,13 @@ pub(super) async fn on_next_peer(
     }
 
     Ok(DriveStep::Stay)
+}
+
+fn cancel_replacement(pending: NextPeer, negotiator: &mut MediaNegotiator, timeline: &Timeline) {
+    pending.session.peer.close();
+    negotiator.escalation_failed();
+    timeline.record(
+        "ICE restart",
+        "original peer recovered, replacement cancelled",
+    );
 }

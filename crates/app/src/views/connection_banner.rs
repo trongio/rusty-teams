@@ -12,6 +12,7 @@ const BANNER_HEIGHT: f32 = 32.;
 const BANNER_TEXT_SIZE: f32 = 12.;
 const BANNER_ICON_SIZE: f32 = 14.;
 
+/// `left` is the space the rail takes left of the islands, so the banner lines up with them.
 pub fn render_connection_banner(
     banner: BannerText,
     left: f32,

@@ -12,7 +12,7 @@ use calling::{
 };
 use session::{Session, SessionConfig, Transport};
 
-use super::schedule::{MeetingDraft, attendee_for};
+use super::schedule::{Invitee, MeetingDraft, attendee_for};
 
 const START_RETRY_STEPS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -214,6 +214,7 @@ impl CallLauncher {
             local_start: draft.local_start,
             local_end: draft.local_end,
             time_zone_name: draft.time_zone_name,
+            day_shift: draft.day_shift,
             attendees,
             repeat: draft.repeat,
             details: draft.details,
@@ -277,6 +278,33 @@ impl CallLauncher {
             .session();
         chatsvc::Calendar::new(&session)
             .respond(event_id, ical_uid, reply, send_response, comment)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn forward_event(
+        &self,
+        event_id: &str,
+        ical_uid: Option<&str>,
+        people: &[Invitee],
+        comment: &str,
+    ) -> Result<(), String> {
+        let session = self
+            .ready_engine()
+            .await
+            .ok_or_else(|| not_ready())?
+            .session();
+        let graph = graph::Graph::new(session.clone());
+        let mut recipients = Vec::with_capacity(people.len());
+        for invitee in people {
+            let looked_up = match invitee.mail {
+                Some(_) => None,
+                None => graph.user_mail(&invitee.user_id).await.ok().flatten(),
+            };
+            recipients.push(attendee_for(invitee, looked_up)?);
+        }
+        chatsvc::Calendar::new(&session)
+            .forward(event_id, ical_uid, &recipients, comment)
             .await
             .map_err(|error| error.to_string())
     }
@@ -435,7 +463,21 @@ async fn start_engine(
         dump_dir,
         ..EngineConfig::default()
     };
-    CallEngine::start(session, poll_session, config).await
+    let (engine, events) = CallEngine::start(session, poll_session, config).await?;
+    let mut recovery = engine.subscribe_recovery();
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match recovery.recv().await {
+                Ok(detail) => {
+                    crate::diagnostics::record(format!("calls: trouter recovery: {detail}"))
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+    Ok((engine, events))
 }
 
 #[derive(Clone, Copy)]

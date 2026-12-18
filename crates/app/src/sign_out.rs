@@ -22,13 +22,14 @@ use crate::app_state::AppState;
 const MARKER_FILE: &str = "sign-out-pending";
 /// Account files and folders in the data folder, besides the cache databases. Both contexts are
 /// covered: a personal sign-in keeps its images and its `account-context.json` too.
-const ACCOUNT_ENTRIES: [&str; 6] = [
+const ACCOUNT_ENTRIES: [&str; 7] = [
     app_base::orgs::ORGS_FILE,
     app_base::account_context::CONTEXT_FILE,
     app_base::account_context::OS_SSO_REFUSED_FILE,
     "images",
     "images-personal",
     "banners",
+    crate::views::image_viewer::PICTURE_FOLDER,
 ];
 /// Every org's cache: `cache.sqlite3`, `cache-<tenant id>.sqlite3` and their `-wal`/`-shm`.
 const CACHE_PREFIX: &str = "cache";
@@ -338,9 +339,12 @@ fn remove(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::time::Instant;
 
-    use super::{account_paths, attempts, custom_session, is_account_entry, remove, remove_all};
+    #[cfg(unix)]
+    use super::remove_all;
+    use super::{account_paths, attempts, custom_session, is_account_entry, remove};
 
     #[test]
     fn the_old_browser_profiles_of_this_account_only_go_with_it() {
@@ -382,6 +386,7 @@ mod tests {
             "images",
             "images-personal",
             "banners",
+            "opened-pictures",
         ] {
             assert!(is_account_entry(name), "{name}");
         }
@@ -399,6 +404,7 @@ mod tests {
             "cachex.sqlite3",
             "cache.sqlite3.bak",
             "sign-out-pending",
+            "cache.opened-pictures",
         ] {
             assert!(!is_account_entry(name), "{name}");
         }

@@ -71,7 +71,7 @@ impl ConversationView {
                 let window_width = f32::from(window.viewport_size().width);
                 let state = self.app.read(cx);
                 let list_width = state.chat_list_width.shown(window_width);
-                window_width - state.rail_width() - list_width - 2. * ISLAND_GAP
+                window_width - state.rail_width(window_width) - list_width - 2. * ISLAND_GAP
             }
         }
     }
@@ -295,7 +295,14 @@ impl ConversationView {
                 tr("conversation.header.loading_messages")
             };
         }
-        let inline_tabs = tabs.map(|tabs| h_flex().h_full().flex_1().child(tabs));
+        let draggable = self.popped_out && cfg!(target_os = "linux");
+        let inline_tabs = tabs.map(|tabs| {
+            h_flex()
+                .h_full()
+                .flex_1()
+                .child(tabs)
+                .when(draggable, |row| row.child(drag_area(div().flex_1())))
+        });
         let overflow = self.header_overflows();
         let divided = !overflow
             && matches!(current.selection, Selection::Chat(_))
@@ -314,6 +321,7 @@ impl ConversationView {
                         Some(_) => column.flex_shrink(1.).max_w(px(HEADER_TITLE_MAX_WIDTH)),
                         None => column.flex_1(),
                     })
+                    .when(draggable, |column| drag_area(column.justify_center()))
                     .min_w_0()
                     .overflow_hidden()
                     .gap(px(1.))
@@ -383,6 +391,16 @@ impl ConversationView {
                 .into_any_element(),
         )
     }
+}
+
+fn drag_area(area: Div) -> Div {
+    area.h_full()
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            // The group rename button inside the title claims its own mouse press.
+            if !window.default_prevented() {
+                window.start_window_move();
+            }
+        })
 }
 
 fn header_divider() -> Div {

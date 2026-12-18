@@ -64,7 +64,6 @@ const BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 const BLINK_DIMMED_OPACITY: f32 = 0.45;
 pub(super) const DISABLED_OPACITY: f32 = 0.4;
 /// The width of `border_2`.
-const TILE_BORDER: f32 = 2.;
 const TILE_RADIUS: f32 = 12.;
 const NAME_PLATE_BACKGROUND: f32 = 0.6;
 const COMPACT_PLATE_BELOW: f32 = 200.;
@@ -234,12 +233,15 @@ fn speaking_ring(avatar: AnyElement, speaking: bool) -> Div {
         .child(avatar)
 }
 
+pub(super) const MUTE_BADGE_INSET: f32 = 8.;
+pub(super) const MUTE_BADGE_SIZE: f32 = 24.;
+
 fn mute_badge() -> Div {
     div()
         .absolute()
-        .top(px(8.))
-        .right(px(8.))
-        .size(px(24.))
+        .top(px(MUTE_BADGE_INSET))
+        .right(px(MUTE_BADGE_INSET))
+        .size(px(MUTE_BADGE_SIZE))
         .flex()
         .items_center()
         .justify_center()
@@ -299,14 +301,16 @@ fn name_plate(size: TileSize, name: &str) -> Div {
         .child(name.to_owned())
 }
 
+/// Wider than any tile.
+const PICTURE_SHAPE: f32 = 100.;
+
 /// An image element takes the shape of its picture, also against a given size: a tall picture then
-/// runs out of the bottom of a wide tile, and only its top shows. The tile's own shape prevents it.
-pub(super) fn picture_filling(image: Arc<RenderImage>, width: f32, height: f32) -> Img {
+/// runs out of the bottom of a wide tile, and only its top shows. Only a shape narrower than the
+/// tile makes it grow, so a wide one keeps it at the tile's size.
+pub(super) fn picture_filling(image: Arc<RenderImage>) -> Img {
     img(ImageSource::Render(image))
-        .flex_none()
-        .w(px(width))
-        .h(px(height))
-        .aspect_ratio(width.max(1.) / height.max(1.))
+        .size_full()
+        .aspect_ratio(PICTURE_SHAPE)
 }
 
 const MIN_OWN_TILE: f32 = 120.;
@@ -359,18 +363,14 @@ fn video_tile(
             transparent_black()
         })
         .child(
-            picture_filling(
-                image,
-                (size.width - 2. * TILE_BORDER).max(0.),
-                (size.height - 2. * TILE_BORDER).max(0.),
-            )
-            .debug_selector(|| "call-tile-picture".into())
-            .object_fit(if extras.fitted {
-                ObjectFit::Contain
-            } else {
-                ObjectFit::Cover
-            })
-            .rounded(px(TILE_RADIUS)),
+            picture_filling(image)
+                .debug_selector(|| "call-tile-picture".into())
+                .object_fit(if extras.fitted {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::Cover
+                })
+                .rounded(px(TILE_RADIUS)),
         )
         .child(name_plate(size, name))
         .when(muted, |tile| tile.child(mute_badge()))
@@ -902,12 +902,15 @@ fn share_button(app: &Entity<AppState>, model: &CallModel, menu_open: bool) -> A
         false,
     );
     if !model.can_share() {
+        let tooltip_key = if model.is_live() {
+            "calls.chrome.no_share_sources"
+        } else {
+            "calls.chrome.sharing_when_connected"
+        };
         return face
             .opacity(DISABLED_OPACITY)
             .cursor_default()
-            .tooltip(|window, cx| {
-                Tooltip::new(tr("calls.chrome.sharing_when_connected")).build(window, cx)
-            })
+            .tooltip(move |window, cx| Tooltip::new(tr(tooltip_key)).build(window, cx))
             .into_any_element();
     }
     let app = app.clone();
@@ -1271,7 +1274,15 @@ pub(super) fn person_tile(
     now: Instant,
 ) -> AnyElement {
     let element = plain_person_tile(state, model, remote, size, now);
-    with_tile_menu(app, model, &remote.mri, &remote.name, false, element)
+    with_tile_menu(
+        app,
+        model,
+        &remote.mri,
+        &remote.name,
+        false,
+        remote.muted,
+        element,
+    )
 }
 
 pub(super) fn plain_person_tile(
@@ -1363,7 +1374,15 @@ pub(super) fn own_tile(
     if own_mri.is_empty() {
         return element;
     }
-    with_tile_menu(app, model, &own_mri, &tr("common.you"), true, element)
+    with_tile_menu(
+        app,
+        model,
+        &own_mri,
+        &tr("common.you"),
+        true,
+        model.muted,
+        element,
+    )
 }
 
 pub(super) fn plain_own_tile(
@@ -1634,6 +1653,25 @@ pub fn render_call_view(
         .children(lobby_banner(app, model, call.lobby_list_open))
         .children(lock_banner(app, model))
         .children(health_banner(app, model))
+        .when(
+            model.camera_on && state.call_backgrounds.selection_missing(),
+            |banners| {
+                banners.child(
+                    h_flex()
+                        .id("call-background-banner")
+                        .w_full()
+                        .h(px(BANNER_HEIGHT))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme::surface_raised())
+                        .text_color(theme::text())
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tr(calling::notices::BACKGROUND_IMAGE_FAILED_NOTICE)),
+                )
+            },
+        )
         .children(sharing_banner(app, model, state.call_share_sound))
         .children(consult_banner(app, state));
     let (stage_banners, chrome_banners) = if fullscreen {
@@ -1927,17 +1965,26 @@ mod tests {
 
     /// The element took the picture's shape before, so a tall one ran out of the tile.
     #[gpui_kit::test]
-    fn a_tall_picture_stays_inside_its_wide_tile(cx: &mut TestAppContext) {
+    fn a_picture_of_any_shape_stays_inside_its_tile(cx: &mut TestAppContext) {
         use gpui_kit::{IntoElement as _, point, px, size};
-        let picture = image::RgbaImage::new(36, 64);
-        let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(picture)]));
-        let tile = TileSize::sixteen_by_nine(480.);
         let window = cx.add_empty_window();
-        window.draw(point(px(0.), px(0.)), size(px(800.), px(600.)), |_, _| {
-            super::video_tile(tile, image, "", false, false, &Default::default()).into_any_element()
-        });
-        let bounds = window.debug_bounds("call-tile-picture").unwrap();
-        assert_eq!(bounds.size, size(px(476.), px(266.)));
+        for (width, height) in [(36, 64), (64, 36), (48, 48)] {
+            for tile in [480., 160.] {
+                let picture = image::RgbaImage::new(width, height);
+                let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(picture)]));
+                let tile = TileSize::sixteen_by_nine(tile);
+                window.draw(point(px(0.), px(0.)), size(px(800.), px(600.)), |_, _| {
+                    super::video_tile(tile, image, "", false, false, &Default::default())
+                        .into_any_element()
+                });
+                let bounds = window.debug_bounds("call-tile-picture").unwrap();
+                assert_eq!(
+                    bounds.size,
+                    size(px(tile.width - 4.), px(tile.height - 4.)),
+                    "{width}x{height}"
+                );
+            }
+        }
     }
 
     #[test]

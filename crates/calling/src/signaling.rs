@@ -1052,36 +1052,9 @@ impl Signaling {
         .await
     }
 
-    /// Gives the call leg new callback addresses, as Teams web does when its socket moved.
-    pub async fn move_call_links(
-        &self,
-        call_leg_url: &str,
-        callbacks: &CallbackLinks,
-    ) -> Result<()> {
-        self.post_json(
-            "POST callLeg new links",
-            call_leg_url,
-            moved_call_links_body(callbacks),
-        )
-        .await
-    }
-
-    /// Gives the conversation new callback addresses. The answer may bring the roster.
-    pub async fn move_conversation_links(
-        &self,
-        conversation: &Conversation,
-        from: &Participant,
-        callbacks: &CallbackLinks,
-    ) -> Result<Option<Value>> {
-        let url = conversation.link("notificationLinks")?;
-        let mut answer = self
-            .post_json_body(
-                "POST notificationLinks",
-                url,
-                notification_links_body(from, callbacks),
-            )
-            .await?;
-        Ok(Some(answer["roster"].take()).filter(Value::is_object))
+    pub(crate) async fn refresh_call_links(&self, url: &str, links: &CallbackLinks) -> Result<()> {
+        self.post_json("POST callLeg refresh", url, call_links_body(links))
+            .await
     }
 
     pub async fn keep_conversation_alive(
@@ -1090,13 +1063,29 @@ impl Signaling {
         from: &Participant,
         callbacks: &CallbackLinks,
     ) -> Result<()> {
+        self.refresh_conversation_links(conversation, from, callbacks)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn refresh_conversation_links(
+        &self,
+        conversation: &Conversation,
+        from: &Participant,
+        callbacks: &CallbackLinks,
+    ) -> Result<Option<Value>> {
         let url = conversation.link("notificationLinks")?;
-        self.post_json(
-            "POST notificationLinks",
-            url,
-            notification_links_body(from, callbacks),
-        )
-        .await
+        let mut response = self
+            .post_json_body(
+                "POST notificationLinks",
+                url,
+                notification_links_body(from, callbacks),
+            )
+            .await?;
+        Ok(response
+            .get_mut("roster")
+            .filter(|v| v.is_object())
+            .map(Value::take))
     }
 }
 
@@ -1436,19 +1425,38 @@ pub fn escalation_answer_body(
     })
 }
 
-/// Source: `callParticipantUpdate` of the Teams web calling package (`updateKeepAliveUrl`).
-pub fn moved_call_links_body(callbacks: &CallbackLinks) -> Value {
-    let mut links = acceptance_links(callbacks);
-    links.extend(link_map(&CALL_LINK_NAMES, |name| callbacks.call(name)));
-    links.extend(link_map(&["mediaAcknowledgement", "rejection"], |name| {
-        callbacks.call(name)
-    }));
-    json!({
-        "callParticipantUpdate": {
-            "links": links,
-            "clientContentForMediaController": media_controller_links(callbacks),
-        },
-    })
+fn call_links_body(callbacks: &CallbackLinks) -> Value {
+    // Teams web updateKeepAliveUrl: replace the call and media controller URLs together.
+    let events = [
+        "mediaAcknowledgement",
+        "rejection",
+        "acknowledgement",
+        "mediaRenegotiation",
+        "replacement",
+        "progress",
+        "mediaAnswer",
+        "newMediaOffer",
+        "redirection",
+        "balanceUpdate",
+        "acceptance",
+        "controlVideoStreaming",
+        "dominantSpeakerInfo",
+        "csrcInfo",
+        "end",
+        "retargetCompletion",
+        "transfer",
+        "transferAcceptance",
+        "transferCompletion",
+        "holdCompletion",
+        "resumeCompletion",
+        "updateMediaDescriptions",
+        "monitorCompletion",
+        "updateCallStateCompletion",
+    ];
+    json!({"callParticipantUpdate": {
+        "links": link_map(&events, |name| callbacks.call(name)),
+        "clientContentForMediaController": media_controller_links(callbacks),
+    }})
 }
 
 pub fn notification_links_body(from: &Participant, callbacks: &CallbackLinks) -> Value {
@@ -2042,6 +2050,30 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_readdresses_roster_call_and_media_callbacks_on_the_same_route() {
+        let old = callbacks();
+        let new = CallbackLinks::new("https://example.test/new", old.call_id());
+        let conversation = notification_links_body(&from(), &new);
+        let call = call_links_body(&new);
+        let update = &call["callParticipantUpdate"];
+        for url in [
+            &conversation["roster"]["rosterUpdate"],
+            &conversation["links"]["conversationEnd"],
+            &update["links"]["mediaRenegotiation"],
+            &update["links"]["end"],
+            &update["clientContentForMediaController"]["controlVideoStreaming"],
+            &update["clientContentForMediaController"]["csrcInfo"],
+        ] {
+            assert!(
+                url.as_str()
+                    .unwrap()
+                    .starts_with("https://example.test/new/callAgent/call-1/")
+            );
+        }
+        assert_eq!(conversation["participants"]["from"], from().wire());
+    }
+
+    #[test]
     fn meeting_subscribe_is_roster_only() {
         let meeting = MeetingTarget {
             thread_id: "19:meeting_x@thread.v2".into(),
@@ -2245,24 +2277,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(null_details.meeting_state, None);
-    }
-
-    #[test]
-    fn a_moved_call_hands_out_every_address_at_the_new_socket() {
-        let callbacks = CallbackLinks::new("https://new.example/v4/f/b/", "call-1");
-        let body = moved_call_links_body(&callbacks);
-        let update = &body["callParticipantUpdate"];
-        for name in [
-            "end",
-            "mediaRenegotiation",
-            "mediaAnswer",
-            "mediaAcknowledgement",
-        ] {
-            let link = update["links"][name].as_str().unwrap();
-            assert!(link.starts_with("https://new.example/v4/f/b/callAgent/call-1/"));
-            assert!(link.ends_with(&format!("/call/{name}/")), "{link}");
-        }
-        assert!(update["clientContentForMediaController"]["controlVideoStreaming"].is_string());
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub(crate) struct ListDrag {
 }
 
 /// The handle in the gap right of the list column. A double click goes back to the default width.
-fn handle(app: &Entity<AppState>, left: f32) -> AnyElement {
+fn handle(app: &Entity<AppState>, rail: f32, list_width: f32) -> AnyElement {
     let app = app.clone();
     div()
         .id(HANDLE)
@@ -35,7 +35,7 @@ fn handle(app: &Entity<AppState>, left: f32) -> AnyElement {
         .absolute()
         .top_0()
         .bottom(px(ISLAND_GAP))
-        .left(px(left))
+        .left(px(rail + list_width))
         .w(px(ISLAND_GAP))
         .flex()
         .justify_center()
@@ -63,15 +63,13 @@ impl AppShell {
     pub(super) fn resizable_list(
         &self,
         islands: Div,
+        rail: f32,
         list_width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         islands
             .relative()
-            .child(handle(
-                &self.state,
-                self.state.read(cx).rail_width() + list_width,
-            ))
+            .child(handle(&self.state, rail, list_width))
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<ChatListResize>, window, cx| {
                     // The button came up where the app could not see it, so the drag is over.
@@ -81,9 +79,8 @@ impl AppShell {
                         return;
                     }
                     let pointer = f32::from(event.event.position.x - event.bounds.left());
-                    let rail_width = this.state.read(cx).rail_width();
-                    let width = pointer - rail_width - ISLAND_GAP / 2.;
                     let window_width = f32::from(window.viewport_size().width);
+                    let width = pointer - this.state.read(cx).rail_width(window_width) - ISLAND_GAP / 2.;
                     let start = this
                         .list_drag
                         .map_or(this.state.read(cx).chat_list_width, |drag| drag.start);

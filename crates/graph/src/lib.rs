@@ -25,7 +25,10 @@ pub use files::{
     next_expected_start, numbered_name, percent_done, share_id, shared_file,
 };
 pub use library::DriveEntry;
-pub use mailbox::{MailboxWorkingHours, parse_working_hours, working_hours_body};
+pub use mailbox::{
+    MailboxWorkingHours, OutlookCategory, parse_master_categories, parse_working_hours,
+    working_hours_body,
+};
 pub use models::{
     Attachment, Body, Channel, Chat, ChatViewpoint, Identity, Member, Mention, Message,
     OnlineMeetingInfo, Photo, Presence, Reaction, Sender, Tag, Team, UNKNOWN_USER_NAME, User,

@@ -88,9 +88,7 @@ pub(super) fn tinted_chip(text: String, background: Hsla) -> Div {
 }
 
 fn cover(image: std::sync::Arc<RenderImage>) -> Img {
-    img(ImageSource::Render(image))
-        .size_full()
-        .object_fit(ObjectFit::Cover)
+    super::call_view::picture_filling(image).object_fit(ObjectFit::Cover)
 }
 
 fn speaker_video(
@@ -180,12 +178,7 @@ pub(super) fn self_view(state: &AppState, model: &CallModel, now: Instant) -> Op
             .border_1()
             .border_color(theme::border_strong())
             .child(
-                super::call_view::picture_filling(
-                    image,
-                    SELF_VIEW_WIDTH - 2.,
-                    SELF_VIEW_HEIGHT - 2.,
-                )
-                .object_fit(ObjectFit::Cover),
+                super::call_view::picture_filling(image).object_fit(ObjectFit::Cover),
             )
             .into_any_element(),
     )

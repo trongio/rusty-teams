@@ -14,11 +14,6 @@ pub(super) struct DriveState {
     pub(super) _device_watcher: crate::device_watch::DeviceWatcher,
     pub(super) own_mri: String,
     pub(super) links: CallbackLinks,
-    pub(super) socket_returns: tokio::sync::watch::Receiver<u64>,
-    pub(super) link_move: Option<link_move::LinkMove>,
-    pub(super) moved_roster_tx: mpsc::UnboundedSender<Value>,
-    pub(super) moved_roster_rx: mpsc::UnboundedReceiver<Value>,
-    pub(super) renegotiations: u32,
     pub(super) participant: Participant,
     pub(super) callbacks: mpsc::UnboundedReceiver<TrouterCallback>,
     pub(super) grant: RelayGrant,
@@ -67,6 +62,8 @@ pub(super) struct DriveState {
     pub(super) leave_at: Option<Instant>,
     pub(super) restart_requested: bool,
     pub(super) restart_attempted: bool,
+    /// When the next ICE restart is due.
+    pub(super) restart_at: Option<Instant>,
     pub(super) reconnect_deadline: Option<Instant>,
     pub(super) next: Option<NextPeer>,
     pub(super) roster: Roster,
@@ -108,6 +105,7 @@ pub(super) struct DriveState {
     pub(super) send_requests: RequestFilter,
     pub(super) send_capabilities: SendCapabilityReporter,
     pub(super) bitrate_governor: BitrateGovernor,
+    pub(super) last_bitrate_cap_error: Option<String>,
     pub(super) same_peer_deadline: Option<Instant>,
     pub(super) same_peer_grace_until: Option<Instant>,
     pub(super) meeting_chat: Option<String>,
@@ -115,6 +113,7 @@ pub(super) struct DriveState {
     pub(super) share_pending: Option<ShareSource>,
     pub(super) portal_pending: Option<ShareKind>,
     pub(super) glare_resend: Option<GlareResend>,
+    pub(super) share_carry: ShareCarry,
     pub(super) deferred_changes: Vec<Change>,
     pub(super) remote_direct_share: Option<String>,
     pub(super) sent_replacement: Option<Replacement>,
@@ -157,8 +156,9 @@ pub(super) async fn prepare(
     let accept_mode = incoming
         .as_ref()
         .map_or(AcceptMode::Audio, |incoming| incoming.accept);
-    let (links, participant, mut callbacks, incoming_media) = match incoming {
+    let (mut links, participant, mut callbacks, incoming_media) = match incoming {
         Some(IncomingCall {
+            callback_changes: _,
             accept: _,
             notification,
             attached,
@@ -222,7 +222,9 @@ pub(super) async fn prepare(
         format!("relay grant, expires in {} s", grant.expires_in_seconds),
     );
 
-    let factory = devices::shared_factory();
+    let factory = control
+        .until_hangup(devices::shared_factory_async())
+        .await?;
     let mut input = options.input.clone();
     let mut output = options.output.clone();
     let audio = AudioSetup::start(&factory, options.audio, options.tone_hz, &input, &output);
@@ -230,6 +232,8 @@ pub(super) async fn prepare(
     let mic = match warm_microphone {
         _ if !audio.microphone_pending => MicStart::settled(),
         Some(warm) => MicStart::opening(warm),
+        // The unmute of the join dialog can arrive during the requests above.
+        None if control.unmute_waits() => MicStart::opening(WarmMicrophone::start(&options.input)),
         None => MicStart::released(),
     };
     control.send(CallUpdate::ListenOnly(audio.listen_only));
@@ -512,6 +516,8 @@ pub(super) async fn prepare(
             let modalities = accepted_modalities(
                 matches!(video_answer, AnswerVideo::Send(_)) && answered.camera_mid.is_some(),
             );
+            // The socket used for attach can change while ringing or gathering ICE.
+            links = inner.refresh_route(links.call_id());
             let acknowledged = setup_step(
                 control,
                 signaling.accept(
@@ -754,17 +760,10 @@ pub(super) async fn prepare(
     let (echo_add_tx, mut echo_add_rx) = mpsc::unbounded_channel::<Result<()>>();
     let mut echo_add_pending = false;
 
-    let (moved_roster_tx, moved_roster_rx) = mpsc::unbounded_channel();
-
     let mut drive_state = DriveState {
         _device_watcher,
         own_mri,
-        socket_returns: inner.socket_returns(&links),
         links,
-        link_move: None,
-        moved_roster_tx,
-        moved_roster_rx,
-        renegotiations: 0,
         participant,
         callbacks,
         grant,
@@ -813,6 +812,7 @@ pub(super) async fn prepare(
         leave_at,
         restart_requested: false,
         restart_attempted: false,
+        restart_at: None,
         reconnect_deadline,
         next,
         roster,
@@ -854,6 +854,7 @@ pub(super) async fn prepare(
         send_requests,
         send_capabilities,
         bitrate_governor,
+        last_bitrate_cap_error: None,
         same_peer_deadline,
         same_peer_grace_until,
         meeting_chat,
@@ -861,6 +862,7 @@ pub(super) async fn prepare(
         share_pending,
         portal_pending,
         glare_resend,
+        share_carry: ShareCarry::Idle,
         deferred_changes,
         remote_direct_share,
         sent_replacement,

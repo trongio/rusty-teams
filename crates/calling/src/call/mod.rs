@@ -2,11 +2,15 @@ mod audio_switch;
 mod bots;
 mod commands;
 mod escalation;
-mod link_move;
 mod media_ticks;
 mod mic_start;
 mod peer_sdp;
+mod recovery;
+#[cfg(test)]
+#[path = "tests/recovery_drive.rs"]
+mod recovery_drive;
 mod setup;
+mod share_carry;
 mod signaling_loop;
 mod stats;
 mod teardown;
@@ -17,6 +21,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use self::share_carry::{
+    ShareCarry, carry_share_to_own_line, share_carry_failed, stop_carried_share,
+};
 use self::{audio_switch::*, bots::*, escalation::*, peer_sdp::*, stats::*, teardown::*};
 
 use chatsvc::TrouterCallback;
@@ -27,7 +34,6 @@ use libwebrtc::prelude::*;
 use libwebrtc::rtp_transceiver::{RtpTransceiver, RtpTransceiverDirection, RtpTransceiverInit};
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::RtcStats;
-use serde_json::Value;
 use session::Session;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -76,10 +82,11 @@ use crate::notices::{
     NOT_CONNECTED_FOR_VIDEO, ON_HOLD_NOTICE, RAISE_HAND_FAILED_NOTICE, REACTION_FAILED_NOTICE,
     RECORDING_JOIN_FAILED_NOTICE, RECORDING_NOT_STARTED_NOTICE, RECORDING_START_FAILED_NOTICE,
     RECORDING_STOP_FAILED_NOTICE, REMOVE_PARTICIPANT_FAILED_NOTICE, RESUME_FAILED_NOTICE,
-    SHARE_QUEUED_NOTICE, SHARE_REFUSED_NOTICE, SHARING_START_NOTICE, SPOTLIGHT_FAILED_NOTICE,
-    STOP_SPOTLIGHT_FAILED_NOTICE, TRANSFER_CALL_FAILED_NOTICE, TRANSFER_FAILED_NOTICE,
-    TRANSFER_NOT_ALLOWED_NOTICE, TRANSFERRING_NOTICE, VIDEO_FAILED_NOTICE,
-    WHITEBOARD_OPEN_FAILED_NOTICE, WHITEBOARDS_MEETINGS_ONLY_NOTICE, notice_with_detail,
+    SHARE_QUEUED_NOTICE, SHARE_REFUSED_NOTICE, SHARE_STOPPED_GROUP_CALL_NOTICE,
+    SHARING_START_NOTICE, SPOTLIGHT_FAILED_NOTICE, STOP_SPOTLIGHT_FAILED_NOTICE,
+    TRANSFER_CALL_FAILED_NOTICE, TRANSFER_FAILED_NOTICE, TRANSFER_NOT_ALLOWED_NOTICE,
+    TRANSFERRING_NOTICE, VIDEO_FAILED_NOTICE, WHITEBOARD_OPEN_FAILED_NOTICE,
+    WHITEBOARDS_MEETINGS_ONLY_NOTICE, notice_with_detail,
 };
 use crate::organizer::{MeetingCapability, Modality, StateStep, Target, modality_steps};
 use crate::outcome::{embedded_end, failed_participant_count, outcome_summary};
@@ -119,13 +126,15 @@ use crate::video_layout::{
 use crate::video_receive::{
     ReceiveChange, SourceRequester, VideoCounters, VideoReceive, spawn_video_pump,
 };
-use crate::video_send::{LocalVideo, SendSource, VideoMode};
+use crate::video_send::{LocalVideo, SendSource, VideoMode, line_sends};
 use crate::whiteboard;
 
 const END_CALLBACK_WAIT: Duration = Duration::from_secs(4);
 const STATS_PERIOD: Duration = Duration::from_millis(200);
 const TICKS_PER_SECOND: u32 = 5;
-const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+const PASSIVE_RECONNECT: Duration = Duration::from_secs(10);
+const ICE_RECOVERY: Duration = Duration::from_secs(20);
+const RECONNECT_WINDOW: Duration = PASSIVE_RECONNECT.saturating_add(ICE_RECOVERY);
 const OUTGOING_TIMEOUT: Duration = Duration::from_secs(90);
 const BROKER_IDLE_WAIT: Duration = Duration::from_millis(500);
 const BROKER_RETRY_WAIT: Duration = Duration::from_secs(3);
@@ -292,6 +301,7 @@ impl CallSpec {
 }
 
 pub(crate) struct IncomingCall {
+    pub callback_changes: tokio::sync::watch::Receiver<()>,
     pub accept: AcceptMode,
     pub notification: CallNotification,
     pub attached: Attached,
@@ -471,6 +481,8 @@ impl CallEngine {
             &mut control,
             &mut state,
             &mut report,
+            #[cfg(test)]
+            |_, _| {},
         )
         .await;
         let failure = match outcome {
@@ -576,11 +588,33 @@ async fn drive(
     control: &mut CallControl,
     state: &mut CallState,
     report: &mut CallReport,
+    #[cfg(test)] mut before_tick: impl FnMut(&mut setup::DriveState, &CallState) + Send,
 ) -> Result<()> {
     let mut resolved = options.clone();
+    // A cloned watch receiver retains unread changes, including message loss
+    // while ringing even when the callback address stayed the same.
+    let (mut endpoints, attached_links) = match &plan {
+        Plan::Incoming(incoming) => (
+            incoming.callback_changes.clone(),
+            Some(incoming.links.clone()),
+        ),
+        Plan::Outgoing(_) => (inner.callback_changes(), None),
+    };
     let mut session = setup::prepare(inner, &mut resolved, timeline, plan, live, control).await?;
+    let mut recovery = recovery::Recovery::default();
+    // Acceptance may already use a newer address than attach.
+    if attached_links.is_some_and(|links| links != session.links) {
+        recovery.reconnect(session.is_meeting);
+    }
+    let mut media_probe = recovery::MediaProbe::default();
+    let record_recovery = |detail: &'static str| {
+        timeline.record("callback recovery", detail);
+        inner.record_recovery(detail);
+    };
     let options = &resolved;
     loop {
+        #[cfg(test)]
+        before_tick(&mut session, state);
         mic_start::settle_microphone(&mut session, options, live, control, state, timeline);
         match signaling_loop::promote_escalation(
             &mut session,
@@ -599,26 +633,78 @@ async fn drive(
             setup::DriveStep::Next => continue,
             setup::DriveStep::Stay => {}
         }
+        recovery.observe_leg(session.keep_alive_link.as_deref());
         let next_peer_deadline = session.next.as_ref().and_then(|pending| pending.deadline);
         let glare_at = session.glare_resend.as_ref().map(|resend| resend.at);
         let remote_set = session.remote_set;
         let echo_add_pending = session.echo_add_pending;
         let device_deadline = session.device_debounce.deadline();
         let reconnect_deadline = session.reconnect_deadline;
+        match (media_probe.interrupted(), reconnect_deadline.is_some()) {
+            (false, true) => record_recovery("media disconnected, checking signalling"),
+            (true, false) => record_recovery("media reconnected"),
+            _ => {}
+        }
+        media_probe.observe(
+            reconnect_deadline,
+            options.reconnect_window,
+            session.is_meeting,
+            session.restart_requested,
+            inner.probe_callback_socket(),
+        );
+        let retry_at = session.restart_at;
         let leave_at = session.leave_at;
         let same_peer_deadline = session.same_peer_deadline;
         let same_peer_grace_until = session.same_peer_grace_until;
         let outgoing_deadline = session.outgoing_deadline;
         let keep_alive_at = session.keep_alive_at;
-        let restart_ready = session.restart_requested
+        let share_carry_at = session.share_carry.deadline();
+        let restart_at = media_probe.restart_at(
+            session.restart_requested,
+            session.restart_attempted,
+            Instant::now(),
+        );
+        let restart_ready = restart_at.is_some()
             && session.same_peer.is_none()
             && session.next.is_none()
-            && session.glare_resend.is_none()
-            && reconnect_deadline.is_some_and(|end| end > Instant::now());
+            && session.glare_resend.is_none();
         let wake = tokio::select! {
-            Some(callback) = session.callbacks.recv() => DriveWake::Callback(callback),
-            Ok(()) = session.socket_returns.changed() => DriveWake::SocketBack,
-            Some(roster) = session.moved_roster_rx.recv() => DriveWake::MovedRoster(roster),
+            outcome = media_probe.complete() => {
+                record_recovery(match outcome {
+                    chatsvc::Confirmed::Alive => "media interruption: socket answered",
+                    chatsvc::Confirmed::Reconnected => "media interruption: socket reconnected",
+                    chatsvc::Confirmed::Unconfirmed => "media interruption: socket unconfirmed",
+                    chatsvc::Confirmed::Unsupported => "media interruption: socket check unavailable",
+                });
+                continue;
+            }
+            Some(callback) = session.callbacks.recv() => DriveWake::Callback(Incoming::Push(callback)),
+            Ok(()) = endpoints.changed() => {
+                recovery.reconnect(session.is_meeting);
+                continue;
+            }
+            result = recovery.next() => {
+                if endpoints.has_changed().unwrap_or(false) {
+                    recovery.reconnect(session.is_meeting);
+                    continue;
+                }
+                let Some(mut result) = result else {
+                    let links = inner.refresh_route(session.links.call_id());
+                    record_recovery(if links == session.links {
+                        "refreshing links, address unchanged"
+                    } else {
+                        "refreshing links, address changed"
+                    });
+                    session.links = links;
+                    recovery.start(&session.remote, &session.links, session.keep_alive_link.clone());
+                    continue;
+                };
+                if result.snapshot.as_ref().is_some_and(|body| session.roster.stale_snapshot(body)) {
+                    result.snapshot = None;
+                }
+                let Some(snapshot) = recovery.finish(result, record_recovery) else { continue };
+                DriveWake::Callback(Incoming::Snapshot(snapshot))
+            }
             Some(result) = session.echo_add_rx.recv(), if echo_add_pending => DriveWake::EchoAdd(result),
             Some(event) = session.current.events.recv() => DriveWake::Peer(event),
             Some(event) = next_peer_event(&mut session.next) => DriveWake::NextPeer(event),
@@ -629,7 +715,14 @@ async fn drive(
             _ = sleep_until(device_deadline.unwrap_or_else(far_future)), if device_deadline.is_some() => {
                 DriveWake::DeviceSettle
             }
-            _ = std::future::ready(()), if restart_ready => DriveWake::RestartIce,
+            _ = async {
+                if let Some(at) = restart_at && at > Instant::now() {
+                    sleep_until(at).await;
+                }
+            }, if restart_ready => DriveWake::RestartIce,
+            _ = sleep_until(retry_at.unwrap_or_else(far_future)), if retry_at.is_some() => {
+                DriveWake::RestartDue
+            }
             _ = sleep_until(reconnect_deadline.unwrap_or_else(far_future)), if reconnect_deadline.is_some() => {
                 DriveWake::Reconnect
             }
@@ -650,6 +743,9 @@ async fn drive(
             _ = sleep_until(keep_alive_at.unwrap_or_else(far_future)), if keep_alive_at.is_some() => {
                 DriveWake::KeepAlive
             }
+            _ = sleep_until(share_carry_at.unwrap_or_else(far_future)), if share_carry_at.is_some() => {
+                DriveWake::ShareCarry
+            }
         };
         let step = match wake {
             DriveWake::Callback(callback) => {
@@ -664,32 +760,9 @@ async fn drive(
                     state,
                     report,
                     callback,
+                    &mut recovery,
                 )
                 .await?
-            }
-            DriveWake::SocketBack => {
-                link_move::start(&mut session, inner, timeline);
-                setup::DriveStep::Stay
-            }
-            DriveWake::MovedRoster(roster) => {
-                let changed = link_move::apply(&mut session.roster, &session.own_mri, &roster);
-                timeline.record(
-                    "roster",
-                    format!("read again after the reconnect, changed={changed}"),
-                );
-                if changed {
-                    signaling_loop::on_roster_change(
-                        &mut session,
-                        timeline,
-                        live,
-                        control,
-                        state,
-                        report,
-                    )
-                    .await
-                } else {
-                    setup::DriveStep::Stay
-                }
             }
             DriveWake::EchoAdd(result) => {
                 signaling_loop::on_echo_add(
@@ -799,9 +872,39 @@ async fn drive(
                 .await?
             }
             DriveWake::RestartIce => {
-                media_ticks::restart_ice(&mut session, live, state, control, timeline).await
+                // The live peer can recover before its Connected event wins select!.
+                if session.current.connected() {
+                    signaling_loop::original_recovered(&mut session, timeline, control, state);
+                    continue;
+                }
+                // A reconnected endpoint may still be in the callback refresh debounce.
+                // The ICE answer must go to the new socket, not the previous one.
+                let links = inner.refresh_route(session.links.call_id());
+                if links != session.links {
+                    record_recovery("address changed before ICE restart");
+                    session.links = links;
+                }
+                media_ticks::restart_ice(
+                    &mut session,
+                    options,
+                    inner,
+                    live,
+                    state,
+                    control,
+                    timeline,
+                )
+                .await
+            }
+            DriveWake::RestartDue => {
+                session.restart_at = None;
+                session.restart_requested = session.reconnect_deadline.is_some();
+                if session.restart_requested {
+                    timeline.record("ICE restart", "due, the peer is still not connected");
+                }
+                setup::DriveStep::Stay
             }
             DriveWake::Reconnect => {
+                record_recovery("media recovery timed out");
                 media_ticks::on_reconnect_timeout(
                     &mut session,
                     inner,
@@ -900,18 +1003,16 @@ async fn drive(
                 .await?
             }
             DriveWake::KeepAlive => {
-                media_ticks::on_keep_alive(
-                    &mut session,
-                    inner,
-                    options,
-                    timeline,
-                    recording,
-                    live,
-                    control,
-                    state,
-                    report,
-                )
-                .await?
+                // Serialize the full notificationLinks body with endpoint repairs.
+                // Resolve the current route when the request actually starts.
+                session.keep_alive_at =
+                    Some(Instant::now() + keep_alive_period(session.keep_alive_seconds));
+                recovery.keep_alive();
+                setup::DriveStep::Stay
+            }
+            DriveWake::ShareCarry => {
+                carry_share_to_own_line(&mut session, options, live, control, timeline).await;
+                setup::DriveStep::Stay
             }
         };
         match step {
@@ -928,10 +1029,13 @@ async fn drive(
     Ok(())
 }
 
+enum Incoming {
+    Push(TrouterCallback),
+    Snapshot(serde_json::Value),
+}
+
 enum DriveWake {
-    Callback(TrouterCallback),
-    SocketBack,
-    MovedRoster(Value),
+    Callback(Incoming),
     EchoAdd(Result<()>),
     Peer(PeerEvent),
     NextPeer(PeerEvent),
@@ -941,6 +1045,7 @@ enum DriveWake {
     Device(Option<String>),
     DeviceSettle,
     RestartIce,
+    RestartDue,
     Reconnect,
     Leave,
     NextPeerTimeout,
@@ -949,6 +1054,7 @@ enum DriveWake {
     SamePeerGrace,
     OutgoingTimeout,
     KeepAlive,
+    ShareCarry,
 }
 
 fn far_future() -> Instant {
@@ -1676,6 +1782,41 @@ mod tests {
                 panic!("{layout:?}: {error}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn replacement_conference_offer_uses_fresh_ice_and_keeps_the_muted_track() {
+        use libwebrtc::audio_source::native::NativeAudioSource;
+        use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+        let factory = devices::shared_factory();
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, 100);
+        let mic = factory.create_audio_track("microphone", source);
+        mic.set_enabled(false);
+        let mut peers = Vec::new();
+        let mut credentials = Vec::new();
+        for _ in 0..2 {
+            let peer = factory
+                .create_peer_connection(RtcConfiguration::default())
+                .unwrap();
+            let channel = open_data_channel(&peer, mpsc::unbounded_channel().0).unwrap();
+            let offer = create_offer(&peer, &factory, &mic, Layout::Conference, None)
+                .await
+                .unwrap();
+            assert!(offer.browser_offer.contains("m=application"));
+            let ufrag = offer
+                .signaled
+                .sdp
+                .lines()
+                .find(|line| line.starts_with("a=ice-ufrag:"))
+                .unwrap();
+            credentials.push(ufrag.to_owned());
+            peers.push((peer, channel));
+        }
+        assert_ne!(credentials[0], credentials[1]);
+        peers[0].0.close();
+        assert!(!mic.enabled());
+        assert_eq!(peers[1].0.signaling_state(), SignalingState::HaveLocalOffer);
+        peers[1].0.close();
     }
 
     #[tokio::test]
