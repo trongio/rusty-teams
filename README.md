@@ -120,7 +120,7 @@ Release builds include an OAuth client. To use your own, paste its client ID and
 
 ## How it works
 
-Rusty Teams signs you in through a hidden Teams web page and borrows that page's tokens for its API calls.
+Rusty Teams signs you in with a code on Microsoft's page and keeps the sign-in in your system keyring. No browser runs in the background: the app sends every request and holds the live connection itself.
 
 ```
 +--------------------------- Rusty Teams (Rust) ---------------------------+
