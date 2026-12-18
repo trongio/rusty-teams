@@ -91,7 +91,7 @@ impl<T: MessageTransport> Conversations<T> {
     }
 
     pub async fn set_alerts(&self, conversation_id: &str, enabled: bool) -> Result<()> {
-        let body = json!({"alerts": if enabled { "true" } else { ALERTS_OFF }});
+        let body = alerts_body(enabled);
         let answer = self
             .transport
             .send(Request::with_body(
@@ -273,6 +273,16 @@ fn hidden_flag(conversation: &Value) -> Option<bool> {
     }
 }
 
+/// Teams mutes a chat by turning its `alerts` property off; any other value, or none, rings.
+pub fn is_muted(conversation: &Value) -> bool {
+    conversation["properties"]["alerts"].as_str() == Some(ALERTS_OFF)
+}
+
+/// The body Teams puts on a conversation's `alerts` property.
+pub fn alerts_body(enabled: bool) -> Value {
+    json!({"alerts": if enabled { "true" } else { ALERTS_OFF }})
+}
+
 fn states_in_page(body: &Value) -> Result<Vec<ConversationState>> {
     let conversations = body
         .get("conversations")
@@ -282,7 +292,7 @@ fn states_in_page(body: &Value) -> Result<Vec<ConversationState>> {
         .iter()
         .filter_map(|conversation| {
             let id = conversation["id"].as_str()?;
-            let muted = conversation["properties"]["alerts"].as_str() == Some(ALERTS_OFF);
+            let muted = is_muted(conversation);
             Some(ConversationState {
                 id: id.to_owned(),
                 muted,

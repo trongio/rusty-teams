@@ -21,6 +21,7 @@ pub enum PersonalOperation {
     CalendarView,
     CreateMeeting,
     CallSignalling,
+    MuteChat,
 }
 
 impl PersonalOperation {
@@ -42,6 +43,7 @@ impl PersonalOperation {
             Self::CalendarView => "calendar_view",
             Self::CreateMeeting => "create_meeting",
             Self::CallSignalling => "call_signalling",
+            Self::MuteChat => "mute_chat",
         }
     }
 
@@ -62,6 +64,7 @@ impl PersonalOperation {
                 | Self::UploadChatMedia
                 | Self::UploadDocument
                 | Self::CallSignalling
+                | Self::MuteChat
         )
     }
 }
@@ -137,6 +140,7 @@ mod tests {
             PersonalOperation::Presence,
             PersonalOperation::RealtimeConnect,
             PersonalOperation::UploadChatMedia,
+            PersonalOperation::MuteChat,
         ] {
             assert!(protocol.ensure_researched(operation).is_ok());
         }

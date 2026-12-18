@@ -80,6 +80,27 @@ impl AppState {
         if self.chat_record(chat_id).is_none() {
             return;
         }
+        // A personal account has no sync engine: it writes the mute through its own session.
+        if let Some(session) = self.writable_personal_session() {
+            let _ = self.store.set_chat_muted(chat_id, muted);
+            self.reload_sidebar(cx);
+            let owned_id = chat_id.to_owned();
+            let revert_id = owned_id.clone();
+            self.run_chat_action(
+                mute_label(muted),
+                async move {
+                    chatsvc::personal::alerts::set_chat_muted(&session, &owned_id, muted).await?;
+                    Ok(())
+                },
+                move |state, cx| {
+                    let _ = state.store.set_chat_muted(&revert_id, !muted);
+                    state.reload_sidebar(cx);
+                },
+                |_, _| {},
+                cx,
+            );
+            return;
+        }
         let Some(engine_or_demo) = self.chat_action_engine(cx) else {
             return;
         };
@@ -91,11 +112,7 @@ impl AppState {
         let owned_id = chat_id.to_owned();
         let revert_id = owned_id.clone();
         self.run_chat_action(
-            if muted {
-                app_base::ui_locale::tr("state.label.mute")
-            } else {
-                app_base::ui_locale::tr("state.label.unmute")
-            },
+            mute_label(muted),
             async move { engine.set_chat_muted(&owned_id, muted).await },
             move |state, cx| {
                 let _ = state.store.set_chat_muted(&revert_id, !muted);
@@ -502,7 +519,7 @@ impl AppState {
 
     pub(crate) fn leave_removed_selection(&mut self, next: Option<String>, cx: &mut Context<Self>) {
         match next {
-            Some(next_id) => self.select(Selection::Chat(next_id), cx),
+            Some(next_id) => self.select(self.list_selection(next_id), cx),
             None => {
                 self.selection = None;
                 self.keep_unread = None;
@@ -522,25 +539,36 @@ impl AppState {
         next_chat_id(&self.chat_sections(), chat_id)
     }
 
-    pub fn adjacent_chat_id(&self, step: Step) -> Option<String> {
-        let current = match &self.selection {
-            Some(Selection::Chat(chat_id)) => Some(chat_id.as_str()),
-            _ => None,
-        };
-        step_id(&visible_chat_ids(&self.chat_sections()), current, step)
+    /// A row of the chat list is a chat or a channel kept in a chat folder.
+    fn list_selection(&self, id: String) -> Selection {
+        crate::app_state::selection_for(&self.sidebar, &id).unwrap_or(Selection::Chat(id))
     }
 
-    pub fn adjacent_unread_chat_id(&self, step: Step) -> Option<String> {
-        let current = match &self.selection {
-            Some(Selection::Chat(chat_id)) => Some(chat_id.as_str()),
+    fn list_position(&self) -> Option<&str> {
+        match &self.selection {
+            Some(Selection::Chat(id) | Selection::Channel(id)) => Some(id.as_str()),
             _ => None,
-        };
-        step_unread_id(&self.chat_sections(), current, step)
+        }
+    }
+
+    pub fn adjacent_chat_selection(&self, step: Step) -> Option<Selection> {
+        step_id(
+            &visible_chat_ids(&self.chat_sections()),
+            self.list_position(),
+            step,
+        )
+        .map(|id| self.list_selection(id))
+    }
+
+    pub fn adjacent_unread_chat_selection(&self, step: Step) -> Option<Selection> {
+        step_unread_id(&self.chat_sections(), self.list_position(), step)
+            .map(|id| self.list_selection(id))
     }
 
     fn chat_sections(&self) -> Vec<Section> {
         let input = SectionInput {
             chats: &self.sidebar.chats,
+            teams: &self.sidebar.teams,
             directory: &self.directory,
             collapsed: &self.collapsed,
             expanded_lists: &self.expanded_lists,
@@ -584,6 +612,14 @@ impl AppState {
             .ok();
         })
         .detach();
+    }
+}
+
+fn mute_label(muted: bool) -> String {
+    if muted {
+        app_base::ui_locale::tr("state.label.mute")
+    } else {
+        app_base::ui_locale::tr("state.label.unmute")
     }
 }
 

@@ -14,6 +14,7 @@ pub mod chat_settings;
 pub mod compose_copilot;
 pub mod conversations;
 pub mod copilot;
+pub mod custom_emojis;
 pub mod drafts;
 pub mod emotions;
 mod error;
@@ -54,6 +55,8 @@ pub mod translate;
 pub mod user_profiles;
 pub mod window;
 
+const CLIENT_VERSION: &str = "1415/26091712213";
+
 pub use activity_feed::{
     ACTIVITY_FEED_ID, ActivityFeed, ActivityHorizons, ActivityItem, ActivitySnapshot,
 };
@@ -84,7 +87,7 @@ pub use chat_settings::{
     ChatSettingsDocument, EnterKeyBehavior, MeetingChatNotifications, MessageDensity,
     NotificationAccountSettings, NotificationPreset, UpArrowBehavior,
 };
-pub use conversations::{ConversationState, Conversations};
+pub use conversations::{ConversationState, Conversations, alerts_body, is_muted};
 pub use drafts::{ScheduledDraft, ScheduledDrafts};
 pub use emotions::{EmotionReaction, MessageEmotions, parse_message_emotions, user_id_from_mri};
 pub use error::{Error, Result};

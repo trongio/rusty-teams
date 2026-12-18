@@ -483,6 +483,14 @@ async fn sync_once(
         let _ = store.upsert_chats(&changed_chats);
         let _ = events.send(BackendEvent::Core(CoreEvent::SidebarChanged));
     }
+    // The chat list carries each chat's mute (`alerts`), also one set on another device.
+    let listed: HashSet<&str> = chats.iter().map(|chat| chat.id.as_str()).collect();
+    let mutes = mute_changes(&conversations, &listed, |chat_id| {
+        stored.get(store, chat_id).is_some_and(|chat| chat.muted)
+    });
+    if !mutes.is_empty() && store.apply_muted_states(&mutes).is_ok() {
+        let _ = events.send(BackendEvent::Core(CoreEvent::SidebarChanged));
+    }
 
     let read = fetch_changed_messages(lanes, store, events, &chats, &refresh).await;
     let fetched = read.len();
@@ -1080,6 +1088,23 @@ fn collect_name_hints_from_conversations(
     }
 }
 
+/// The mute flags of listed chats that differ from what the store has.
+fn mute_changes(
+    conversations: &[Value],
+    listed: &HashSet<&str>,
+    stored_muted: impl Fn(&str) -> bool,
+) -> Vec<(String, bool)> {
+    conversations
+        .iter()
+        .filter_map(|conversation| {
+            let chat_id = conversation.get("id").and_then(Value::as_str)?;
+            let muted = chatsvc::is_muted(conversation);
+            (listed.contains(chat_id) && muted != stored_muted(chat_id))
+                .then(|| (chat_id.to_owned(), muted))
+        })
+        .collect()
+}
+
 /// Combines CSA and chatsvc chat rows by id, keeping richer members/titles and the newer preview.
 fn merge_chats(
     csa_chats: Vec<store::ChatRecord>,
@@ -1508,6 +1533,32 @@ mod tests {
     use store::{ChatRecord, MemberRecord, MessageRecord};
 
     use super::*;
+
+    #[test]
+    fn the_chat_list_brings_mutes_and_unmutes_from_any_device() {
+        let conversations = vec![
+            json!({"id": "19:muted@thread.v2", "properties": {"alerts": "false"}}),
+            json!({"id": "19:unmuted@thread.v2", "properties": {"alerts": "true"}}),
+            json!({"id": "19:plain@thread.v2", "properties": {}}),
+            json!({"id": "19:same@thread.v2", "properties": {"alerts": "false"}}),
+            json!({"id": "48:notifications", "properties": {"alerts": "false"}}),
+        ];
+        let listed: HashSet<&str> = [
+            "19:muted@thread.v2",
+            "19:unmuted@thread.v2",
+            "19:plain@thread.v2",
+            "19:same@thread.v2",
+        ]
+        .into();
+        let stored_muted = |chat_id: &str| matches!(chat_id, "19:unmuted@thread.v2" | "19:same@thread.v2");
+        assert_eq!(
+            super::mute_changes(&conversations, &listed, stored_muted),
+            [
+                ("19:muted@thread.v2".to_owned(), true),
+                ("19:unmuted@thread.v2".to_owned(), false),
+            ]
+        );
+    }
 
     #[test]
     fn members_in_the_chat_list_keep_their_exact_account() {
