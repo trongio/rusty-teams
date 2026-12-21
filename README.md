@@ -2,37 +2,69 @@
 
 <img src="crates/app/assets/icon/teams-fast-256.png" alt="Rusty Teams logo" width="112">
 
-# Rusty Teams
+# Rusty Teams, no browser
 
-**A native Microsoft Teams client, written in Rust. Runs on Windows, Linux and macOS. Just sign in.**
+**A native Microsoft Teams client for Linux and personal Microsoft accounts. No hidden browser, no Electron, no web view.**
 
 [![Rust](https://img.shields.io/badge/Rust-2024-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![GPUI](https://img.shields.io/badge/UI-GPUI-c4642d)](https://www.gpui.rs/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-3b3b3b)](#platforms)
+[![Platform](https://img.shields.io/badge/platform-Linux-3b3b3b)](#what-is-different)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea043)](LICENSE)
 [![Discord](https://img.shields.io/badge/chat-Discord-5865f2?logo=discord&logoColor=white)](https://discord.gg/SPQQp3DCH)
 
-[Install](#install) · [Features](#features) · [How it works](#how-it-works) · [Roadmap](ROADMAP.md) · [Discord](https://discord.gg/SPQQp3DCH)
+[What is different](#what-is-different) · [Memory](#memory) · [Install](#install) · [Features](#features) · [How it works](#how-it-works) · [Teams without a browser](#teams-without-a-browser-for-developers) · [Roadmap](ROADMAP.md) · [Discord](https://discord.gg/SPQQp3DCH)
 
 <a href="https://youtu.be/TbThfI_MqEI"><img src="site/assets/img/promo-youtube.jpg" alt="Rusty Teams product tour on YouTube" width="800"></a>
 
 </div>
 
 > [!NOTE]
-> Unofficial, not affiliated with Microsoft. It uses the same web APIs as the Teams web app, which can change at any time.
+> Unofficial: not affiliated with Microsoft, and not made or supported by the original Rusty Teams project. It uses the same web APIs as the Teams web app, which can change at any time.
+
+## What is different
+
+This is a fork of [danieldaeschle/rusty-teams](https://github.com/danieldaeschle/rusty-teams). The original signs in through a browser and, for a personal account on Linux, keeps that browser running hidden for as long as the app is open. This fork talks to Teams itself.
+
+| | Original | This fork |
+|---|---|---|
+| Personal accounts (Teams Free) | Yes, through a hidden browser | Yes, directly |
+| Work and school accounts | Yes | **No** |
+| Platforms | Windows, Linux, macOS | Linux only |
+| Sign-in | In a browser window the app controls | A code you enter on Microsoft's page, in any browser |
+| Running in the background | The app and a browser | The app |
+| Sign-in is stored in | A browser profile | The system keyring |
+
+Use the [original project](https://github.com/danieldaeschle/rusty-teams) if you have a work or school account, or use Windows or macOS. Almost all of the app is its work.
+
+## Memory
+
+A personal account on one Ubuntu 24.04 computer, December 2026:
+
+| | With the hidden browser | This fork |
+|---|---|---|
+| Hidden browser, Teams web app loaded | 815 MB | **0 MB, there is none** |
+| App and browser together, soon after start | about 470 MB, with a lighter page in the browser ¹ | **160 to 210 MB** |
+| Browser profile on disk | about 650 MB | **none** |
+
+¹ Measured with an earlier build of this fork that replaced the web app with a nearly empty page. The original does not have that yet; it is proposed in [#742](https://github.com/danieldaeschle/rusty-teams/pull/742).
+
+- **The saving is the browser.** The app itself also needs more memory the longer you use it: version 0.11.100 was at about 600 MB after two hours of use. We have not compared that with the original after the same use.
+- These are single measurements with earlier versions (0.10.x), not a benchmark. Your numbers depend on your chats, pictures and graphics driver.
+- To measure the app yourself: `grep ^Pss: /proc/$(pgrep -xo teams)/smaps_rollup`. For the original, add its browser processes.
 
 ## Install
 
-> **This fork** connects **personal Microsoft accounts** without a hidden browser. Work and school accounts do not work in it yet, and it is built for Linux only: for those, use the [original project](https://github.com/danieldaeschle/rusty-teams).
+1. Download the `.deb` from [Releases](https://github.com/trongio/rusty-teams-no-browser/releases) (Ubuntu 24.04 or newer, x86_64).
+2. Install it: `sudo apt install ./rusty-teams-*.deb`
+3. Start **Rusty Teams**, enter the email of your personal Microsoft account, and enter the code the app shows at [microsoft.com/link](https://microsoft.com/link).
 
-Download the `.deb` from [this fork's releases](https://github.com/trongio/rusty-teams/releases). To sign in, enter the code the app shows at microsoft.com/link.
+The app starts from a local cache, then syncs live over the Teams realtime socket. It never sees your password.
 
-- Starts from a local cache, then syncs live over the Teams realtime socket.
-- Never sees your password. The sign-in and Google Calendar refresh tokens go to the OS keyring.
-
-Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>`. A nightly updates to newer nightlies and then to the next release.
+The package and the app are still called `rusty-teams`, so it replaces an installed `rusty-teams` package of the original.
 
 ## Features
+
+This list comes from the original project. Some of it depends on a work or school account, such as teams and channels, guest organizations and the Outlook calendar.
 
 **Chats and channels**
 
@@ -72,20 +104,12 @@ Nightly builds of `main` are pre-releases tagged `v<next version>-nightly.<date>
 
 **App**
 
-- Automatic updates on Windows, opt-in on Linux
-- Guest orgs: switch between your home and guest tenants, with unread counts
+- Tells you about new releases of this fork
 - Single instance, tray icon
 
 After each call, a pseudonymized call report is saved to the app data folder `call-reports` (newest 30). Settings > Devices turns it off.
 
-## Platforms
-
-| | Windows | Linux | macOS |
-|---|---|---|---|
-| Download | `.exe` (x64, ARM64) | `.tar.gz`, AppImage, deb, rpm, Arch package, Flatpak | `.app` (Apple Silicon, macOS 14+) |
-| Sign-in | Not in this fork | Code on Microsoft's page | Not built |
-| Tray | Yes | StatusNotifierItem | Menu bar |
-| Updates | Download in the background, restart when idle | Asks, when installed under `~/.local`. Flatpak does not check | Opens the release page |
+## Details
 
 <details>
 <summary><b>Sign-in</b></summary>
@@ -99,8 +123,7 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 <details>
 <summary><b>Linux details</b></summary>
 
-- **Install:** on first start the app offers to install itself to `~/.local/share/rusty-teams/teams` and add a menu entry. Settings > General can install, replace or remove it. A deb, rpm, Flatpak, Nix or AppImage install brings its own menu entry, so the app neither offers nor shows the install there; a copy installed before can still be removed.
-- **Tray:** any StatusNotifierItem host, also from the Flatpak: KDE Plasma natively, GNOME with the AppIndicator extension, a Quickshell bar on Hyprland.
+- **Tray:** any StatusNotifierItem host: KDE Plasma natively, GNOME with the AppIndicator extension, a Quickshell bar on Hyprland.
 - **Window id:** `rusty-teams`, for window manager rules.
 - **Screen sharing on Wayland:** uses the desktop ScreenCast portal (KDE, GNOME, Hyprland).
 - **Runtime:** calls need glib.
@@ -114,7 +137,7 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 2. Finish sign-in in the browser. If Google says the app is not verified, choose Advanced, then continue.
 3. Pick the home calendar and optional extra calendars to write new meetings to.
 
-Release builds include an OAuth client. To use your own, paste its client ID and secret on the same page. Local builds without a built-in client read `TEAMS_GOOGLE_CLIENT_ID` and `TEAMS_GOOGLE_CLIENT_SECRET`.
+The releases of this fork have no built-in Google OAuth client, so paste the client ID and secret of your own on the same page first. Local builds without a built-in client read `TEAMS_GOOGLE_CLIENT_ID` and `TEAMS_GOOGLE_CLIENT_SECRET`.
 
 </details>
 
@@ -185,6 +208,21 @@ Google Calendar refresh tokens use the OS keyring, keyed by account id; access t
 
 </details>
 
+## Teams without a browser, for developers
+
+If you build a Teams client, bot or bridge for personal accounts, this is the part that took the longest to find out. It is not documented by Microsoft and can change at any time.
+
+1. **Device code:** ask `login.microsoftonline.com/<consumer tenant>/oauth2/v2.0/devicecode` for a code with the client id of the personal Teams desktop client. The web client's id does not allow device codes.
+2. **Access tokens:** the refresh token gives one access token per service: Teams sign-in, the Teams middle tier, and Graph for files. Microsoft can return a new refresh token each time, so save it.
+3. **SkypeToken:** post the Teams token to `teams.live.com/api/auth/v2.0/authz/consumer`. The answer has the SkypeToken for chats and calls, and the address of the picture service.
+4. **Pictures:** `teams.live.com/api/mt/beta/imageauth/cookie` sets the cookie for them. Without an `Origin` header it answers 403.
+5. **Live updates:** open the Trouter WebSocket with the SkypeToken.
+6. **Refusals:** share one failed answer between all callers, wait longer each time and follow `Retry-After`.
+
+The code, with exact scopes, headers and tests: [`crates/session/src/personal_client.rs`](crates/session/src/personal_client.rs). Live updates are in [`crates/chatsvc`](crates/chatsvc). Both are MIT licensed.
+
+A work or school account needs a different sign-in, which this fork does not have.
+
 ## Build from source
 
 ```bash
@@ -208,26 +246,15 @@ sudo apt install clang mold sccache pkg-config libclang-dev libglib2.0-dev libfo
 | Task | Command |
 |---|---|
 | Tests | `cargo test` |
-| Windows `.exe` from WSL or Linux | `scripts/build-windows.sh crates/app teams` |
-| macOS `.app` for Apple Silicon (Xcode CLT only) | `scripts/build-macos.sh crates/app teams` |
-| macOS `.app` for Intel Macs (Xcode CLT only) | `MACOS_TARGET=x86_64-apple-darwin scripts/build-macos.sh crates/app teams` |
 | Linux packages in `dist/release` (deb and rpm need [nfpm](https://nfpm.goreleaser.com)) | `packaging/linux/package.sh` |
 | Against Chrome on a debug port | `cargo run -p app -- --endpoint http://127.0.0.1:9222` |
 
 </details>
 
-Contributing: see [CONTRIBUTING.md](CONTRIBUTING.md). [AGENTS.md](AGENTS.md) maps each area to its files.
+## Contributing
+
+Please send changes that are not about the browser-free sign-in to the [original project](https://github.com/danieldaeschle/rusty-teams), so everyone gets them. [AGENTS.md](AGENTS.md) maps each area to its files.
 
 ## License
 
-[MIT](LICENSE)
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=danieldaeschle%2Frusty-teams&type=date&legend=bottom-right">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=danieldaeschle/rusty-teams&type=date&theme=dark&legend=bottom-right" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=danieldaeschle/rusty-teams&type=date&legend=bottom-right" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=danieldaeschle/rusty-teams&type=date&legend=bottom-right" />
- </picture>
-</a>
+[MIT](LICENSE), like the original project by Daniel Däschle and its contributors.

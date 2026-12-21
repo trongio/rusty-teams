@@ -14,7 +14,7 @@ release: 1
 section: net
 priority: optional
 maintainer: ${RUSTY_TEAMS_MAINTAINER}
-homepage: https://github.com/trongio/rusty-teams
+homepage: https://github.com/trongio/rusty-teams-no-browser
 license: MIT
 description: |-
   A fast, native Microsoft Teams chat client (unofficial build of a fork).
