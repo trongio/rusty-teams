@@ -20,6 +20,7 @@ use super::demo::{
 };
 use super::end_screen::{CallEndScreen, end_tone};
 use super::features::{TransferCandidate, room_closed_move};
+use super::launcher::sign_in_needed;
 use super::media::CallMedia;
 use super::mic::save_mic;
 use super::model::{ActiveCall, CallKind, CallModel, ConsultTransfer, ended_notice};
@@ -885,16 +886,29 @@ impl AppState {
                 apply_pictures(call, cx);
                 drop_stopped_media(call, cx);
             }
+            // Mic settings changed during the consult call reached only that call.
+            self.send_call_command(CallCommand::SetMicSettings(self.call_mic));
         }
         self.stop_system_mic();
         match (next_move, end_screen) {
             (Some(next_move), _) => self.join_moved_call(next_move, cx),
             (None, Some(end_screen)) => self.call_end = Some(end_screen),
-            (None, None) => self.raise_notice(notice, None, cx),
+            (None, None) => match reason {
+                EndReason::Failed(message) if message == sign_in_needed() => {
+                    self.raise_sign_in_notice(cx)
+                }
+                _ => self.raise_notice(notice, None, cx),
+            },
         }
         self.refresh_call_history_after_call(cx);
         cx.emit(AppEvent::Call);
         cx.notify();
+    }
+
+    /// Calls need a new sign-in. This fork has no sign-in window to offer here: the banner on top
+    /// asks for the sign-in.
+    pub(super) fn raise_sign_in_notice(&mut self, cx: &mut Context<Self>) {
+        self.raise_notice(sign_in_needed(), None, cx);
     }
 
     pub(super) fn send_call_command(&self, command: CallCommand) {

@@ -12,6 +12,7 @@ use super::super::group_picture::{
 };
 use super::super::profile_card::opens_profile;
 use super::super::widgets::icon;
+use super::header_fit::{HeaderFit, TITLE_EXTRAS_GAP};
 use crate::app_state::Selection;
 use crate::data::{is_one_on_one, one_on_one_bot, others};
 use crate::sidebar_model::{AvatarSpec, Face, group_picture};
@@ -105,6 +106,7 @@ impl ConversationView {
         &self,
         current: &Current,
         tabs: Option<AnyElement>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.request_group_picture(current, cx);
@@ -296,20 +298,57 @@ impl ConversationView {
             };
         }
         let draggable = self.popped_out && cfg!(target_os = "linux");
-        let inline_tabs = tabs.map(|tabs| {
+        let overflow = self.header_overflows();
+        // Measured only while every button shows, see `HeaderFit`.
+        let fit = self
+            .foldable_chat_id()
+            .filter(|_| !overflow)
+            .map(|chat_id| {
+                if self.header_fit.measure(chat_id) {
+                    window.request_animation_frame();
+                }
+                &self.header_fit
+            });
+        let has_title_extras = external.is_some() || rename.is_some();
+        if let Some(fit) = fit {
+            fit.drawing(tabs.is_some(), has_title_extras);
+        }
+        let title_extras = has_title_extras.then(|| {
             h_flex()
+                .relative()
+                .flex_none()
+                .gap(px(TITLE_EXTRAS_GAP))
+                .items_center()
+                .children(external)
+                .children(rename)
+                .children(fit.map(HeaderFit::record_title_extras))
+        });
+        let inline_tabs = tabs.map(|tabs| {
+            let tabs = match fit {
+                Some(fit) => h_flex()
+                    .relative()
+                    .h_full()
+                    .flex_none()
+                    .child(tabs)
+                    .child(fit.record_tabs())
+                    .into_any_element(),
+                None => tabs,
+            };
+            h_flex()
+                .relative()
                 .h_full()
                 .flex_1()
                 .child(tabs)
                 .when(draggable, |row| row.child(drag_area(div().flex_1())))
+                .children(fit.map(HeaderFit::record_tabs_slot))
         });
-        let overflow = self.header_overflows();
         let divided = !overflow
             && matches!(current.selection, Selection::Chat(_))
             && (!call_controls.is_empty() || stack.is_some());
         header
             .relative()
             .child(record_width(&self.header_width))
+            .children(fit.map(HeaderFit::record_header))
             .when(sync.shown_at.is_some() || loading_window, |header| {
                 header.child(progress_bar())
             })
@@ -322,13 +361,16 @@ impl ConversationView {
                         None => column.flex_1(),
                     })
                     .when(draggable, |column| drag_area(column.justify_center()))
+                    .relative()
+                    .debug_selector(|| chat_header_actions::CHAT_HEADER_TITLE_TAG.into())
                     .min_w_0()
                     .overflow_hidden()
                     .gap(px(1.))
+                    .children(fit.map(HeaderFit::record_title))
                     .child(
                         h_flex()
                             .min_w_0()
-                            .gap(px(2.))
+                            .gap(px(TITLE_EXTRAS_GAP))
                             .items_center()
                             .child(
                                 div()
@@ -341,8 +383,7 @@ impl ConversationView {
                                         None => title.child(header_title),
                                     }),
                             )
-                            .children(external)
-                            .children(rename),
+                            .children(title_extras),
                     )
                     .when(!subline.is_empty(), |column| {
                         column.child(
@@ -369,6 +410,7 @@ impl ConversationView {
             .children(self.channel_more_button(cx))
             .children(self.chat_more_button(overflow, cx))
             .children(self.pop_in_button(current))
+            .children(fit.map(HeaderFit::content_end_marker))
     }
     pub(super) fn pop_in_button(&self, current: &Current) -> Option<AnyElement> {
         let Selection::Chat(chat_id) = &current.selection else {
