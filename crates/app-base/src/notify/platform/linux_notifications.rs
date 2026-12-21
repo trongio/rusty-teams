@@ -46,6 +46,8 @@ pub enum NotificationEvent {
     Action {
         logical_key: String,
         action_id: String,
+        /// Lets the window the action opens take the focus on Wayland.
+        activation_token: Option<String>,
     },
     Reply {
         logical_key: String,
@@ -344,6 +346,8 @@ async fn worker(
             return;
         }
     };
+    let mut token_stream = receive_signal(&connection, "ActivationToken").await.ok();
+    let mut activation_token: Option<(u32, String)> = None;
     let mut replied_stream = receive_signal(&connection, "NotificationReplied")
         .await
         .ok();
@@ -352,10 +356,28 @@ async fn worker(
     loop {
         tokio::select! {
             biased;
+            // The desktop sends the token right before the action it belongs to.
+            message = async {
+                match token_stream.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match message {
+                    Some(Ok(message)) => activation_token = message.body().deserialize().ok(),
+                    Some(Err(_)) => {}
+                    None => token_stream = None,
+                }
+            }
             message = action_stream.next() => {
                 let Some(message) = message else { break };
                 if let Ok(message) = message
-                    && let Some(event) = parse_action_invoked(&message, &by_dbus, &history)
+                    && let Some(event) = parse_action_invoked(
+                        &message,
+                        &by_dbus,
+                        &history,
+                        activation_token.take(),
+                    )
                 {
                     let _ = events.send(event);
                     waker.wake();
@@ -627,6 +649,7 @@ fn parse_action_invoked(
     message: &zbus::Message,
     by_dbus: &HashMap<u32, String>,
     history: &History,
+    activation_token: Option<(u32, String)>,
 ) -> Option<NotificationEvent> {
     let (id, action_key): (u32, String) = message.body().deserialize().ok()?;
     let logical_key = by_dbus.get(&id).or(history.logical_key(id))?.clone();
@@ -640,6 +663,9 @@ fn parse_action_invoked(
         } else {
             action_key
         },
+        activation_token: activation_token
+            .filter(|(token_id, _)| *token_id == id)
+            .map(|(_, token)| token),
     })
 }
 

@@ -72,6 +72,9 @@ const DEMO_SPEC_DELAY: Duration = Duration::from_secs(3);
 const DEMO_RING_ENV: &str = "TEAMS_DEMO_RING";
 const DEMO_RING_KIND_ENV: &str = "TEAMS_DEMO_RING_KIND";
 const DEMO_CALL_ENV: &str = "TEAMS_DEMO_CALL";
+/// Set, the demo sends real desktop notifications, to test them against a notification daemon.
+#[cfg(target_os = "linux")]
+const DEMO_DESKTOP_ENV: &str = "TEAMS_DEMO_DESKTOP";
 const DEMO_SCENE_DELAY: Duration = Duration::from_millis(1500);
 const AGENT_BODY_LINES: usize = 2;
 
@@ -150,6 +153,12 @@ pub struct NotificationCenter {
     opening: HashSet<u64>,
     call_windows: HashMap<CallToast, OpenWindow>,
     call_opening: HashSet<CallToast>,
+    /// Rings that show the app's own card instead of the desktop notification.
+    #[cfg(target_os = "linux")]
+    ring_cards: HashSet<u64>,
+    /// The token of the notification action being handled, for the window it raises.
+    #[cfg(target_os = "linux")]
+    activation_token: Option<String>,
     ring_tone: Option<SoundHandle>,
     ringback: Option<SoundHandle>,
     reconnecting: Option<SoundHandle>,
@@ -261,6 +270,10 @@ impl NotificationCenter {
             opening: HashSet::new(),
             call_windows: HashMap::new(),
             call_opening: HashSet::new(),
+            #[cfg(target_os = "linux")]
+            ring_cards: HashSet::new(),
+            #[cfg(target_os = "linux")]
+            activation_token: None,
             ring_tone: None,
             ringback: None,
             reconnecting: None,
@@ -280,7 +293,7 @@ impl NotificationCenter {
                 ))
             }),
             #[cfg(target_os = "linux")]
-            desktop: if app.read(cx).mode.demo {
+            desktop: if app.read(cx).mode.demo && std::env::var_os(DEMO_DESKTOP_ENV).is_none() {
                 None
             } else {
                 DesktopNotifications::start(waker.clone())
@@ -1060,6 +1073,20 @@ fn call_cards_while_desktop_connected(toasts: &[(CallToast, f32)]) -> Vec<(CallT
         .collect()
 }
 
+/// Where the desktop notification is the alert, only a ring in `ring_cards` gets a card.
+#[cfg(any(target_os = "linux", test))]
+fn cards_to_show(
+    mode: CallCardMode,
+    toasts: &[(CallToast, f32)],
+    ring_cards: &HashSet<u64>,
+) -> Vec<(CallToast, f32)> {
+    let mut cards = call_cards_while_desktop_connected(toasts);
+    if mode == CallCardMode::DesktopOnly {
+        cards.retain(|(key, _)| matches!(key, CallToast::Ring(id) if ring_cards.contains(id)));
+    }
+    cards
+}
+
 impl NotificationCenter {
     #[cfg(target_os = "linux")]
     fn desktop_supports_actions(&self) -> bool {
@@ -1083,25 +1110,46 @@ impl NotificationCenter {
     /// - On GNOME, Niri, and X11 where a card would be an unanchored plain window, the desktop
     ///   notification is the sole alert when the daemon advertises `actions`; the card remains
     ///   the fallback when no daemon with `actions` is connected.
+    /// - A ring in `ring_cards` moves from the desktop notification to a card.
     #[cfg(target_os = "linux")]
     fn card_is_the_alert(&self, key: CallToast) -> bool {
         self.call_opening.contains(&key)
             || self
                 .call_windows
                 .get(&key)
-                .is_some_and(|window| window.anchored.is_some())
+                .is_some_and(|window| window.anchored.is_some() || self.has_ring_card(key))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_ring_card(&self, key: CallToast) -> bool {
+        matches!(key, CallToast::Ring(ring_id) if self.ring_cards.contains(&ring_id))
+    }
+
+    /// The desktop notification can be gone (clicked, dismissed) or missed while the phone still
+    /// rings. With the main window in front the ring shows as a card over it, and stays one.
+    #[cfg(target_os = "linux")]
+    fn update_ring_cards(&mut self, cx: &mut Context<Self>) {
+        let ringing: HashSet<u64> = self
+            .home
+            .read(cx)
+            .rings
+            .ringing()
+            .map(|entry| entry.ring.ring_id)
+            .collect();
+        self.ring_cards.retain(|ring_id| ringing.contains(ring_id));
+        if !ringing.is_empty() && self.main_window_active(cx) {
+            self.ring_cards.extend(ringing);
+        }
     }
 
     #[cfg(target_os = "linux")]
     fn sync_ring_cards(&mut self, cx: &mut Context<Self>) {
-        if self.call_card_mode(cx) == CallCardMode::DesktopOnly {
-            let stale: Vec<CallToast> = self.call_windows.keys().copied().collect();
-            for key in stale {
-                self.close_call_window(key, cx);
-            }
-            return;
-        }
-        let rings = call_cards_while_desktop_connected(&self.call_toasts(cx));
+        self.update_ring_cards(cx);
+        let rings = cards_to_show(
+            self.call_card_mode(cx),
+            &self.call_toasts(cx),
+            &self.ring_cards,
+        );
         let stale: Vec<CallToast> = self
             .call_windows
             .keys()
@@ -1234,16 +1282,20 @@ impl NotificationCenter {
         // A Wayland client cannot place its own window, so the card goes on the layer shell
         // where the compositor has one (KDE, wlroots). When the desktop notification daemon
         // supports `actions`, do not fall back to an unanchored plain window that duplicates the
-        // banner on GNOME/Niri/X11.
+        // banner on GNOME/Niri/X11. A ring in `ring_cards` replaces its banner, so it may.
+        #[cfg(target_os = "linux")]
+        let ring_card = self.has_ring_card(key);
         #[cfg(target_os = "linux")]
         let (options, fallback, layered) = match self.call_card_mode(cx) {
+            CallCardMode::DesktopOnly if ring_card => (options, None, false),
             CallCardMode::DesktopOnly => {
                 self.call_opening.remove(&key);
                 return;
             }
             CallCardMode::LayerShellOnly => {
                 let corner = self.settings.corner;
-                (corner_card_options(slot, area, corner), None, true)
+                let fallback = ring_card.then_some(options);
+                (corner_card_options(slot, area, corner), fallback, true)
             }
             CallCardMode::CardWithFallback => {
                 if cx.compositor_name() == "Wayland" && !LAYER_SHELL_REFUSED.load(Ordering::Relaxed)
@@ -1288,6 +1340,7 @@ impl NotificationCenter {
                     }
                     #[cfg(target_os = "linux")]
                     if window.anchored.is_none()
+                        && !this.has_ring_card(key)
                         && this.call_card_mode(cx) == CallCardMode::DesktopOnly
                     {
                         let _ = window
@@ -1937,7 +1990,12 @@ impl NotificationCenter {
                 NotificationEvent::Action {
                     logical_key,
                     action_id,
-                } => self.handle_desktop_action(&logical_key, &action_id, cx),
+                    activation_token,
+                } => {
+                    self.activation_token = activation_token;
+                    self.handle_desktop_action(&logical_key, &action_id, cx);
+                    self.activation_token = None;
+                }
                 NotificationEvent::Reply { logical_key, text } => {
                     if let Some(DesktopKey::Message(id)) = parse_logical_key(&logical_key) {
                         if self.is_dismissed(id) {
@@ -1984,6 +2042,12 @@ impl NotificationCenter {
                 self.activate(id, cx);
             }
             DesktopKey::Message(id) if action_id == action::MARK_READ => self.mark_read(id, cx),
+            // The click closed the notification, so the ring needs its card.
+            DesktopKey::Ring(ring_id) if action_id == action::DEFAULT => {
+                self.raise_main_window(cx);
+                self.ring_cards.insert(ring_id);
+                self.sync_windows(cx);
+            }
             DesktopKey::Ring(ring_id) if action_id == action::DECLINE => {
                 self.queue_desktop_close(DesktopKey::Ring(ring_id));
                 self.home
@@ -2097,7 +2161,11 @@ impl NotificationCenter {
     }
 
     fn raise_main_window(&mut self, cx: &mut Context<Self>) {
-        self.raise_main_window_for_launch(None, cx);
+        #[cfg(target_os = "linux")]
+        let activation_token = self.activation_token.take();
+        #[cfg(not(target_os = "linux"))]
+        let activation_token = None;
+        self.raise_main_window_for_launch(activation_token, cx);
     }
 
     /// `activation_token` is the one the desktop gave a second instance whose launch asked
@@ -3033,6 +3101,26 @@ mod tests {
                 (CallToast::Meeting(3), 96.),
                 (CallToast::Ring(9), 140.)
             ]
+        );
+    }
+
+    #[test]
+    fn only_a_ring_that_left_its_notification_gets_a_card_beside_the_desktop() {
+        use super::{CallCardMode, CallToast, cards_to_show};
+
+        let toasts = [
+            (CallToast::Ring(7), 140.),
+            (CallToast::Meeting(3), 96.),
+            (CallToast::Ring(9), 140.),
+        ];
+        let moved = std::collections::HashSet::from([9]);
+        assert_eq!(
+            cards_to_show(CallCardMode::DesktopOnly, &toasts, &moved),
+            vec![(CallToast::Ring(9), 140.)]
+        );
+        assert_eq!(
+            cards_to_show(CallCardMode::LayerShellOnly, &toasts, &moved),
+            toasts.to_vec()
         );
     }
 
