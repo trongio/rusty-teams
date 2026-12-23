@@ -110,6 +110,7 @@ async fn personal_messages_edit_put_keeps_the_quote_property() {
         "19:a",
         "m1",
         html,
+        Some("[]"),
         Some(quoted),
     )
     .await
@@ -124,6 +125,7 @@ async fn personal_messages_edit_put_keeps_the_quote_property() {
     let body = requests[0].body.as_ref().unwrap();
     assert_eq!(body["content"], html);
     assert_eq!(body["properties"]["qtdMsgs"], quoted);
+    assert_eq!(body["properties"]["mentions"], "[]");
 }
 
 #[tokio::test]

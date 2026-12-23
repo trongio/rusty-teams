@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 use store::MessageRecord;
 
 use crate::markdown::escape_html;
+use crate::mentions::{MentionInput, apply_mentions};
 use crate::preview::quote_preview;
-use crate::stored::attachments;
+use crate::stored::{MentionInfo, attachments};
 
 const REPLY_ITEMTYPE: &str = "http://schema.skype.com/Reply";
 const MENTION_ITEMTYPE: &str = "http://schema.skype.com/Mention";
@@ -189,12 +190,60 @@ pub(crate) fn message_properties(
 
 /// The chatsvc `mentions` entries; `None` for a team or tag mention (their chatsvc ids are not at hand).
 pub(crate) fn mention_entries(mentions: &[OutgoingMention]) -> Option<Vec<Value>> {
-    mentions.iter().map(mention_entry).collect()
+    mentions
+        .iter()
+        .map(|mention| mention_entry(mention, ORGID_PREFIX))
+        .collect()
 }
 
-fn mention_entry(mention: &OutgoingMention) -> Option<Value> {
+/// A message body of a personal account with its mentions placed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonalMentions {
+    /// The body as it is sent.
+    pub html: String,
+    /// `properties.mentions` as it is sent.
+    pub entries: String,
+    /// The body and the mentions as the store keeps them.
+    pub stored_html: String,
+    pub stored: String,
+}
+
+pub fn personal_mentions(html: &str, inputs: &[MentionInput]) -> PersonalMentions {
+    let (stored_html, placed) = apply_mentions(html, inputs);
+    let entries: Vec<Value> = placed
+        .iter()
+        .filter_map(|mention| mention_entry(mention, LIVE_PREFIX))
+        .collect();
+    let stored: Vec<MentionInfo> = placed.iter().map(stored_mention).collect();
+    PersonalMentions {
+        html: chatsvc_mention_html(&stored_html, &placed),
+        entries: Value::Array(entries).to_string(),
+        stored_html,
+        stored: serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_owned()),
+    }
+}
+
+fn stored_mention(mention: &OutgoingMention) -> MentionInfo {
+    let (user_id, target_id) = match &mention.target {
+        MentionTarget::User { user_id } => (Some(user_id.clone()), user_id),
+        MentionTarget::Everyone { chat_id } => (None, chat_id),
+        MentionTarget::Channel { channel_id } => (None, channel_id),
+        MentionTarget::Team { team_id } => (None, team_id),
+        MentionTarget::Tag { tag_id } => (None, tag_id),
+    };
+    MentionInfo {
+        name: mention.text.clone(),
+        id: Some(i64::from(mention.id)),
+        target_id: Some(target_id.clone()),
+        group: user_id.is_none(),
+        group_kind: None,
+        user_id,
+    }
+}
+
+fn mention_entry(mention: &OutgoingMention, user_prefix: &str) -> Option<Value> {
     let (mri, mention_type) = match &mention.target {
-        MentionTarget::User { user_id } => (prefixed_mri(user_id, ORGID_PREFIX), "person"),
+        MentionTarget::User { user_id } => (prefixed_mri(user_id, user_prefix), "person"),
         MentionTarget::Everyone { chat_id } => (chat_id.clone(), "everyone"),
         MentionTarget::Channel { channel_id } => (channel_id.clone(), "channel"),
         MentionTarget::Team { .. } | MentionTarget::Tag { .. } => return None,
@@ -256,6 +305,29 @@ mod tests {
             content_url: None,
             teams_app_id: None,
         }
+    }
+
+    #[test]
+    fn a_personal_mention_names_the_consumer_account() {
+        let sent = personal_mentions(
+            "<p>hi @Ada &amp; Co and @Everyone</p>",
+            &[
+                MentionInput::user(".cid.abc", "Ada & Co"),
+                MentionInput::everyone("19:chat@thread.v2", "Everyone"),
+            ],
+        );
+        let entries: Value = serde_json::from_str(&sent.entries).unwrap();
+        assert_eq!(entries[0]["mri"], "8:live:.cid.abc");
+        assert_eq!(entries[0]["mentionType"], "person");
+        assert_eq!(entries[1]["mri"], "19:chat@thread.v2");
+        assert_eq!(entries[1]["mentionType"], "everyone");
+        assert!(sent.html.contains(&format!(
+            "itemtype=\"{MENTION_ITEMTYPE}\" itemid=\"0\">Ada &amp; Co</span>"
+        )));
+        assert!(sent.stored_html.contains("<at id=\"0\">Ada &amp; Co</at>"));
+        let stored: Value = serde_json::from_str(&sent.stored).unwrap();
+        assert_eq!(stored[0]["user_id"], ".cid.abc");
+        assert_eq!(personal_mentions("<p>hi</p>", &[]).entries, "[]");
     }
 
     #[test]

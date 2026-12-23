@@ -820,12 +820,14 @@ impl ConversationView {
             } else {
                 let session = personal_session.expect("personal session");
                 let messages = chatsvc::personal::messages(&session);
-                let (personal_html, qtd_msgs) = personal_edit_html(&preserved, &text_html);
+                let body = teams_core::personal_mentions(&text_html, &mentions);
+                let (personal_html, qtd_msgs) = personal_edit_html(&preserved, &body.html);
                 chatsvc::personal::edit_html_with_quotes(
                     &messages,
                     &conversation_id,
                     &edit.message_id,
                     &personal_html,
+                    Some(&body.entries),
                     qtd_msgs.as_deref(),
                 )
                 .await

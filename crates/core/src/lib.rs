@@ -194,7 +194,7 @@ pub use message_link::{
 };
 pub use message_window::{JumpPlan, WINDOW_PAGE_SIZE, WindowPage, jump_plan, without_islands};
 pub use notes_chat::{is_notes_chat, notes_chat_title};
-pub use people::{MentionCandidate, PersonCandidate, PersonSource};
+pub use people::{MentionCandidate, PersonCandidate, PersonSource, stored_mention_candidates};
 pub use personal_history::{load_older_personal, note_personal_gap};
 pub use personal_settings::{PersonalSetting, refresh_personal_settings, save_personal_setting};
 pub use presence::{Activity, Availability, Presence};
@@ -224,7 +224,7 @@ pub use stored::{
 };
 pub use table::{Cell, PICKER_COLUMNS, PICKER_ROWS, TABLE_MARK, Table, TableEdit};
 pub use team_admin::{MAX_CHANNEL_DESCRIPTION_LENGTH, MAX_CHANNEL_NAME_LENGTH};
-pub use teams_quote::chatsvc_kept_html;
+pub use teams_quote::{PersonalMentions, chatsvc_kept_html, personal_mentions};
 pub use time_zone::local_time;
 pub use translation::{
     FALLBACK_TARGET, LanguageStamp, confident_language, default_target, language_name, min_chars,

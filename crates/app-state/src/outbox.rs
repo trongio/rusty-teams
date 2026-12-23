@@ -335,7 +335,12 @@ fn with_personal_quote(
     format!("{blockquote}{body}")
 }
 
-fn personal_message_properties(store: &Store, record: &OutboxRecord, outgoing: &Outgoing) -> Value {
+fn personal_message_properties(
+    store: &Store,
+    record: &OutboxRecord,
+    outgoing: &Outgoing,
+    mentions: &str,
+) -> Value {
     let quoted: Vec<Value> = match outgoing.reply.as_ref() {
         Some(reply) => {
             let original = store
@@ -360,7 +365,7 @@ fn personal_message_properties(store: &Store, record: &OutboxRecord, outgoing: &
             .link_preview
             .as_ref()
             .map_or_else(|| "[]".to_owned(), LinkPreview::links_json),
-        "mentions": "[]",
+        "mentions": mentions,
         "onbehalfof": null,
         "files": crate::personal_upload::files_property(&outgoing.extras().files).to_string(),
         "qtdMsgs": Value::Array(quoted).to_string(),
@@ -384,8 +389,9 @@ async fn personal_attempt(
         upload_personal_image(session, &record.conversation_id, image)
     })
     .await?;
-    let html = with_personal_quote(store, record, outgoing, body);
-    let properties = personal_message_properties(store, record, outgoing);
+    let body = teams_core::personal_mentions(&body, &outgoing.mentions);
+    let html = with_personal_quote(store, record, outgoing, body.html);
+    let properties = personal_message_properties(store, record, outgoing, &body.entries);
     let message_id = chatsvc::personal::post_html_message_with_properties(
         messages,
         &record.conversation_id,
@@ -435,8 +441,10 @@ pub async fn deliver_personal(
         upload_personal_image(session, conversation_id, image)
     })
     .await?;
-    let html = with_personal_quote(store, &record, outgoing, body);
-    let properties = personal_message_properties(store, &record, outgoing);
+    let body = teams_core::personal_mentions(&body, &outgoing.mentions);
+    let html = with_personal_quote(store, &record, outgoing, body.html);
+    let stored_html = with_personal_quote(store, &record, outgoing, body.stored_html);
+    let properties = personal_message_properties(store, &record, outgoing, &body.entries);
     let message_id = chatsvc::personal::post_html_message_with_properties(
         &messages,
         conversation_id,
@@ -458,7 +466,8 @@ pub async fn deliver_personal(
         sender_id: my_user_id,
         sender_name: Some(display_name),
         created_at,
-        body_html: html,
+        body_html: stored_html,
+        mentions_json: body.stored,
         links_json: outgoing
             .link_preview
             .as_ref()

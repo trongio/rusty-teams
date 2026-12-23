@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use graph::{Tag, User};
+use store::{Store, UNKNOWN_USER_NAME};
 
 use crate::engine::{Conversation, META_USER_ID, SyncEngine};
 use crate::error::Result;
@@ -158,14 +159,16 @@ impl<R: Remote> SyncEngine<R> {
         limit: usize,
     ) -> Result<Vec<MentionCandidate>> {
         let conversation = self.resolve(conversation_id).await?;
-        let query = query.trim().trim_start_matches('@').trim().to_lowercase();
+        let query = mention_query(query);
         let my_user_id = self.store.meta(META_USER_ID)?.unwrap_or_default();
         let mut seen: HashSet<String> = HashSet::from([my_user_id]);
 
-        let mut candidates: Vec<MentionCandidate> =
-            ranked(self.everyone_entry(conversation_id)?.into_iter(), &query);
+        let mut candidates: Vec<MentionCandidate> = ranked(
+            everyone_entry(&self.store, conversation_id)?.into_iter(),
+            &query,
+        );
         candidates.extend(ranked(
-            self.local_people(conversation_id)?
+            local_people(&self.store, conversation_id)?
                 .into_iter()
                 .filter(|person| seen.insert(person.user_id.clone()))
                 .map(MentionCandidate::Person),
@@ -201,57 +204,6 @@ impl<R: Remote> SyncEngine<R> {
         Ok(candidates)
     }
 
-    fn local_people(&self, conversation_id: &str) -> Result<Vec<PersonCandidate>> {
-        let member = |user_id: &str, display_name: &str| PersonCandidate {
-            user_id: user_id.to_owned(),
-            display_name: display_name.to_owned(),
-            mail: None,
-            job_title: None,
-            source: PersonSource::Member,
-        };
-        if let Some(chat) = self.store.chat(conversation_id)? {
-            let mut people: Vec<PersonCandidate> = chat
-                .members
-                .iter()
-                .filter_map(|record| Some(member(record.user_id.as_deref()?, &record.display_name)))
-                .collect();
-            // The chat list leaves out a member the directory has no profile for, such as a
-            // person of another organization. The roster has them, their messages have the name.
-            let unlisted = unlisted_ids(
-                crate::native::roster_user_ids(conversation_id),
-                &chat.members,
-            );
-            let names = self.store.display_names(&unlisted).unwrap_or_default();
-            people.extend(
-                unlisted
-                    .iter()
-                    .filter_map(|user_id| Some(member(user_id, names.get(user_id)?))),
-            );
-            return Ok(people);
-        }
-        let mut recent = self
-            .store
-            .messages(conversation_id, None, RECENT_SENDERS_SCANNED)?;
-        recent.reverse();
-        Ok(recent
-            .iter()
-            .filter_map(|record| {
-                Some(member(
-                    record.sender_id.as_deref()?,
-                    record.sender_name.as_deref()?,
-                ))
-            })
-            .collect())
-    }
-
-    fn everyone_entry(&self, conversation_id: &str) -> Result<Option<MentionCandidate>> {
-        Ok(self
-            .store
-            .chat(conversation_id)?
-            .filter(|chat| chat.kind.eq_ignore_ascii_case(GROUP_CHAT_KIND))
-            .map(|chat| MentionCandidate::Everyone { chat_id: chat.id }))
-    }
-
     fn scope_entries(
         &self,
         channel_id: &str,
@@ -285,6 +237,82 @@ impl<R: Remote> SyncEngine<R> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Autocomplete for `@` from the store alone: Everyone in a group chat, then its members. A
+/// personal account has no engine and no directory, and Teams offers it only the people in the chat.
+pub fn stored_mention_candidates(
+    store: &Store,
+    conversation_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MentionCandidate>> {
+    let query = mention_query(query);
+    let my_user_id = store.meta(META_USER_ID)?.unwrap_or_default();
+    let mut seen: HashSet<String> = HashSet::from([my_user_id]);
+    let mut candidates = ranked(everyone_entry(store, conversation_id)?.into_iter(), &query);
+    candidates.extend(ranked(
+        local_people(store, conversation_id)?
+            .into_iter()
+            .filter(|person| person.display_name != UNKNOWN_USER_NAME)
+            .filter(|person| seen.insert(person.user_id.clone()))
+            .map(MentionCandidate::Person),
+        &query,
+    ));
+    candidates.truncate(limit);
+    Ok(candidates)
+}
+
+fn mention_query(typed: &str) -> String {
+    typed.trim().trim_start_matches('@').trim().to_lowercase()
+}
+
+fn local_people(store: &Store, conversation_id: &str) -> Result<Vec<PersonCandidate>> {
+    let member = |user_id: &str, display_name: &str| PersonCandidate {
+        user_id: user_id.to_owned(),
+        display_name: display_name.to_owned(),
+        mail: None,
+        job_title: None,
+        source: PersonSource::Member,
+    };
+    if let Some(chat) = store.chat(conversation_id)? {
+        let mut people: Vec<PersonCandidate> = chat
+            .members
+            .iter()
+            .filter_map(|record| Some(member(record.user_id.as_deref()?, &record.display_name)))
+            .collect();
+        // The chat list leaves out a member the directory has no profile for, such as a
+        // person of another organization. The roster has them, their messages have the name.
+        let unlisted = unlisted_ids(
+            crate::native::roster_user_ids(conversation_id),
+            &chat.members,
+        );
+        let names = store.display_names(&unlisted).unwrap_or_default();
+        people.extend(
+            unlisted
+                .iter()
+                .filter_map(|user_id| Some(member(user_id, names.get(user_id)?))),
+        );
+        return Ok(people);
+    }
+    let mut recent = store.messages(conversation_id, None, RECENT_SENDERS_SCANNED)?;
+    recent.reverse();
+    Ok(recent
+        .iter()
+        .filter_map(|record| {
+            Some(member(
+                record.sender_id.as_deref()?,
+                record.sender_name.as_deref()?,
+            ))
+        })
+        .collect())
+}
+
+fn everyone_entry(store: &Store, conversation_id: &str) -> Result<Option<MentionCandidate>> {
+    Ok(store
+        .chat(conversation_id)?
+        .filter(|chat| chat.kind.eq_ignore_ascii_case(GROUP_CHAT_KIND))
+        .map(|chat| MentionCandidate::Everyone { chat_id: chat.id }))
 }
 
 /// The roster ids that are not among the stored members.
@@ -391,6 +419,36 @@ mod tests {
             .iter()
             .map(|candidate| candidate.display_name().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_personal_group_chat_offers_everyone_and_its_other_members() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_meta(META_USER_ID, "me").unwrap();
+        let member = |user_id: &str, name: &str| store::MemberRecord {
+            user_id: Some(user_id.to_owned()),
+            display_name: name.to_owned(),
+        };
+        store
+            .upsert_chats(&[store::ChatRecord {
+                id: "19:people-test@thread.v2".to_owned(),
+                kind: "group".to_owned(),
+                title: "Trip".to_owned(),
+                members: vec![
+                    member("me", "Me Example"),
+                    member("ada.live", "Ada Example"),
+                    member(".cid.bo", "Bo Sample"),
+                    member("ghost", UNKNOWN_USER_NAME),
+                ],
+                ..store::ChatRecord::default()
+            }])
+            .unwrap();
+        let find = |query: &str| {
+            names(stored_mention_candidates(&store, "19:people-test@thread.v2", query, 10).unwrap())
+        };
+        assert_eq!(find(""), ["Everyone", "Ada Example", "Bo Sample"]);
+        assert_eq!(find("sam"), ["Bo Sample"]);
+        assert!(find("ghost").is_empty());
     }
 
     #[test]

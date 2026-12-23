@@ -180,7 +180,7 @@ pub async fn edit_html(
     message_id: &str,
     html: &str,
 ) -> ChatResult<()> {
-    edit_html_with_quotes(messages, conversation_id, message_id, html, None).await
+    edit_html_with_quotes(messages, conversation_id, message_id, html, None, None).await
 }
 
 pub async fn edit_html_with_quotes<T: MessageTransport>(
@@ -188,6 +188,7 @@ pub async fn edit_html_with_quotes<T: MessageTransport>(
     conversation_id: &str,
     message_id: &str,
     html: &str,
+    mentions: Option<&str>,
     qtd_msgs: Option<&str>,
 ) -> ChatResult<()> {
     PersonalProtocol::new().ensure_researched(PersonalOperation::EditMessage)?;
@@ -196,7 +197,7 @@ pub async fn edit_html_with_quotes<T: MessageTransport>(
             &ConversationRef::chat(conversation_id),
             message_id,
             html,
-            None,
+            mentions,
             None,
             qtd_msgs,
         )

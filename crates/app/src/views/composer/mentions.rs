@@ -18,6 +18,7 @@ use crate::i18n::tr;
 use crate::runtime;
 use crate::theme::{self, ElevatedSurface as _};
 use crate::views::title_bar::TITLE_BAR_HEIGHT;
+use app_base::account_context::TeamsContext;
 use gpui_kit::component::{h_flex, input::InlineToken, v_flex};
 use std::ops::Range;
 use teams_core::{MentionCandidate, OBJECT_MARK};
@@ -134,12 +135,32 @@ impl Composer {
         let Some(conversation_id) = self.conversation_id.clone() else {
             return;
         };
-        let (demo, engine) = {
+        let (demo, personal, engine, store) = {
             let state = self.app.read(cx);
-            (state.mode.demo, state.engine.clone())
+            (
+                state.mode.demo,
+                state.mode.context == TeamsContext::Personal,
+                state.engine.clone(),
+                state.store.clone(),
+            )
         };
         if demo {
             let candidates = crate::demo::mention_candidates(&conversation_id, &query);
+            self.apply_candidates(&query, candidates, cx);
+            return;
+        }
+        if personal {
+            // No engine there, and the people of the chat are all in the store.
+            let candidates = teams_core::stored_mention_candidates(
+                &store,
+                &conversation_id,
+                &query,
+                MENTION_LIMIT,
+            )
+            .unwrap_or_else(|error| {
+                log::warn!("mention candidates not loaded: {error}");
+                Vec::new()
+            });
             self.apply_candidates(&query, candidates, cx);
             return;
         }
