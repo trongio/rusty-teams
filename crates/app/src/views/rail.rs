@@ -322,7 +322,7 @@ impl Render for RailView {
                 state.calendar_available(),
                 caps.teams_and_channels,
                 caps.calls(),
-                caps.mcp_agents,
+                caps.agents,
             )
         };
         let agents = if show_agents {

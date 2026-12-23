@@ -387,9 +387,13 @@ fn main() {
             mac_terminate::attach(&state, cx);
             #[cfg(target_os = "macos")]
             app_menu::install(state.clone(), cx);
-            if mode.capabilities().mcp_agents {
+            if mode.capabilities().mcp {
                 agent_api::init(state.read(cx).store.clone(), arguments.demo, cx);
+            }
+            if mode.capabilities().agents {
                 agents::install(state.clone(), cx);
+            }
+            if mode.capabilities().mcp {
                 agent_direct::install(state.clone(), cx);
             }
             if arguments.demo {

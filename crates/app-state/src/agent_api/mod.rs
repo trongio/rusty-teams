@@ -76,12 +76,14 @@ pub struct AgentApi {
     reinstall_note: Option<String>,
     demo: bool,
     announced_meetings: HashSet<String>,
+    personal_events: tokio::sync::broadcast::Sender<teams_core::CoreEvent>,
 }
 
 struct AgentApiHandle(Entity<AgentApi>);
 
 impl Global for AgentApiHandle {}
 
+const PERSONAL_EVENT_CAPACITY: usize = 256;
 const DEMO_PORT_ENV: &str = "RUSTY_TEAMS_MCP_PORT";
 const SEEN_PROPOSALS_KEY: &str = "activity_seen_proposals";
 
@@ -185,6 +187,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         reinstall_note: None,
         demo,
         announced_meetings: HashSet::new(),
+        personal_events: tokio::sync::broadcast::channel(PERSONAL_EVENT_CAPACITY).0,
     });
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
@@ -210,7 +213,33 @@ pub fn engine_ready(engine: Arc<Engine>, cx: &mut App) {
     };
     let api = api.read(cx);
     if api.source.set_engine(engine.clone()) {
-        bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone());
+        bridge::spawn_message_bridge(engine.subscribe(), api.hub.clone(), api.source.clone());
+    }
+}
+
+/// The personal counterpart of [`engine_ready`]; its events come through [`personal_event`].
+pub fn personal_ready(
+    session: session::Session,
+    images: Option<Arc<store::ImageFileCache>>,
+    cx: &mut App,
+) {
+    let Some(api) = handle(cx) else {
+        return;
+    };
+    let api = api.read(cx);
+    if api.source.set_personal(session, images) {
+        bridge::spawn_message_bridge(
+            api.personal_events.subscribe(),
+            api.hub.clone(),
+            api.source.clone(),
+        );
+    }
+}
+
+/// Hands the bridge an event of a personal account, which has no engine to subscribe to.
+pub fn personal_event(event: &teams_core::CoreEvent, cx: &App) {
+    if let Some(api) = handle(cx) {
+        let _ = api.read(cx).personal_events.send(event.clone());
     }
 }
 

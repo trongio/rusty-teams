@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chatsvc::{Attendee, Calendar, NewEvent, Repeat, ShowAs, Transcripts};
@@ -7,19 +7,30 @@ use mcp::{
     BusySlot, CreatedMeeting, EncodedImage, Meeting, MeetingDraft, MessageExtras,
     PersonAvailability, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
 };
-use store::{MessageRecord, Store};
-use teams_core::CoreEvent;
+use store::{ImageFileCache, MessageRecord, Store};
+use teams_core::{CoreEvent, ImageRef};
 
 use super::extras::{image_kind, message_extras};
 use super::image_scale::downscale;
+use crate::app_state::download_personal_image;
 use crate::backend::Engine;
+use crate::outbox::refresh_personal_conversation;
 
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
+const WORK_ONLY: &str = "not available for a personal Microsoft account";
 const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
 
 pub struct AppSource {
     store: Arc<Store>,
     engine: OnceLock<Arc<Engine>>,
+    personal: Mutex<Option<PersonalAccess>>,
+}
+
+/// What a personal account has instead of an engine.
+#[derive(Clone)]
+struct PersonalAccess {
+    session: session::Session,
+    images: Option<Arc<ImageFileCache>>,
 }
 
 impl AppSource {
@@ -27,6 +38,7 @@ impl AppSource {
         AppSource {
             store,
             engine: OnceLock::new(),
+            personal: Mutex::new(None),
         }
     }
 
@@ -34,8 +46,74 @@ impl AppSource {
         self.engine.set(engine).is_ok()
     }
 
+    /// True for the first session; a later one replaces it.
+    pub fn set_personal(
+        &self,
+        session: session::Session,
+        images: Option<Arc<ImageFileCache>>,
+    ) -> bool {
+        self.personal_lock()
+            .replace(PersonalAccess { session, images })
+            .is_none()
+    }
+
+    fn personal(&self) -> Option<PersonalAccess> {
+        self.personal_lock().clone()
+    }
+
+    fn personal_lock(&self) -> std::sync::MutexGuard<'_, Option<PersonalAccess>> {
+        self.personal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn engine(&self) -> Result<&Arc<Engine>, SourceError> {
-        self.engine.get().ok_or(SourceError::NotConnected)
+        self.engine.get().ok_or_else(|| {
+            if self.personal_lock().is_some() {
+                SourceError::Failed(WORK_ONLY.to_owned())
+            } else {
+                SourceError::NotConnected
+            }
+        })
+    }
+
+    async fn image_bytes(&self, image: &ImageRef) -> Result<Vec<u8>, SourceError> {
+        if let Some(personal) = self.personal() {
+            let cache = personal
+                .images
+                .ok_or_else(|| SourceError::Failed("the image cache is not available".into()))?;
+            let path = match cache.path(image.key()) {
+                Some(path) => path,
+                None => download_personal_image(&personal.session, &cache, image.key())
+                    .await
+                    .map_err(|error| {
+                        SourceError::Failed(format!("image could not be fetched: {error}"))
+                    })?,
+            };
+            return tokio::fs::read(path)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()));
+        }
+        let engine = self.engine()?;
+        let mut events = engine.subscribe();
+        if engine.image(image.key()).is_none() {
+            engine.fetch_image(image).await.map_err(|error| {
+                SourceError::Failed(format!("image could not be fetched: {error}"))
+            })?;
+        }
+        if let Some(stored) = engine.image(image.key()) {
+            return Ok(stored.bytes);
+        }
+        wait_for_image(&mut events, image.key()).await;
+        if engine.image(image.key()).is_none() {
+            engine.fetch_image(image).await.map_err(|error| {
+                SourceError::Failed(format!("image could not be fetched: {error}"))
+            })?;
+        }
+        engine
+            .image(image.key())
+            .map(|stored| stored.bytes)
+            .ok_or_else(|| SourceError::Failed("the image is still loading, try again".to_owned()))
     }
 
     /// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.
@@ -109,33 +187,13 @@ impl TeamsSource for AppSource {
         max_edge: u32,
     ) -> SourceFuture<'a, EncodedImage> {
         Box::pin(async move {
-            let engine = self.engine()?;
             let image = teams_core::images(message)
                 .into_iter()
                 .find(|image| image.id == image_id)
                 .ok_or_else(|| SourceError::Failed(format!("unknown image_id {image_id}")))?;
-            let mut events = engine.subscribe();
-            if engine.image(image.key()).is_none() {
-                engine.fetch_image(&image).await.map_err(|error| {
-                    SourceError::Failed(format!("image could not be fetched: {error}"))
-                })?;
-            }
-            let stored = match engine.image(image.key()) {
-                Some(stored) => stored,
-                None => {
-                    wait_for_image(&mut events, image.key()).await;
-                    if engine.image(image.key()).is_none() {
-                        engine.fetch_image(&image).await.map_err(|error| {
-                            SourceError::Failed(format!("image could not be fetched: {error}"))
-                        })?;
-                    }
-                    engine.image(image.key()).ok_or_else(|| {
-                        SourceError::Failed("the image is still loading, try again".to_owned())
-                    })?
-                }
-            };
+            let bytes = self.image_bytes(&image).await?;
             let kind = image.kind();
-            let scaled = tokio::task::spawn_blocking(move || downscale(&stored.bytes, max_edge))
+            let scaled = tokio::task::spawn_blocking(move || downscale(&bytes, max_edge))
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))?
                 .map_err(SourceError::Failed)?;
@@ -152,6 +210,13 @@ impl TeamsSource for AppSource {
 
     fn refresh_recent(&self, conversation_ids: Vec<String>) -> SourceFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(personal) = self.personal() {
+                for conversation_id in conversation_ids {
+                    refresh_personal_conversation(&personal.session, &self.store, &conversation_id)
+                        .await;
+                }
+                return Ok(());
+            }
             let engine = self.engine()?;
             for conversation_id in conversation_ids {
                 let _ = engine.fetch_newer(&conversation_id).await;

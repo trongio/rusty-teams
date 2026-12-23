@@ -17,7 +17,6 @@ use super::extras::message_extras;
 use super::image_scale::downscale;
 use super::source::AppSource;
 use super::{AgentApi, ProposalEntry, ProposalPicture, ProposalStatus, Thumbnail};
-use crate::backend::Engine;
 use crate::rows::reaction_glyph;
 use crate::runtime;
 
@@ -441,7 +440,11 @@ fn own_reaction_outcome(
     })
 }
 
-pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc<AppSource>) {
+pub fn spawn_message_bridge(
+    mut receiver: tokio::sync::broadcast::Receiver<CoreEvent>,
+    hub: Arc<AgentHub>,
+    source: Arc<AppSource>,
+) {
     let started_at = Utc::now() - CLOCK_SKEW_ALLOWANCE;
     let watch: Arc<SharedWatch> = Arc::default();
     let rescan = Arc::new(AtomicBool::new(false));
@@ -487,7 +490,6 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
         }
     }));
     drop(runtime::spawn(async move {
-        let mut receiver = engine.subscribe();
         let mut watermarks: HashMap<String, DateTime<Utc>> = HashMap::new();
         let mut stored_late: HashMap<String, HashSet<String>> = HashMap::new();
         loop {

@@ -889,6 +889,7 @@ impl McpView {
             .into_iter()
             .map(|(label, candidate)| (candidate.selection.conversation_id().to_owned(), label))
             .collect();
+        let capabilities = self.app.read(cx).mode.capabilities();
         let toggles: [(
             &'static str,
             String,
@@ -957,11 +958,22 @@ impl McpView {
         v_flex()
             .w_full()
             .child(self.scope_block(Scope::Chats, &policy, &titles, cx))
-            .child(self.scope_block(Scope::Channels, &policy, &titles, cx))
-            .children(toggles.map(|(id, title, detail, color, on, flip)| {
-                toggle_row(id, title, detail, color, on)
-                    .on_click(cx.listener(move |_, _, _, cx| agent_api::update_policy(cx, flip)))
-            }))
+            .when(capabilities.teams_and_channels, |tab| {
+                tab.child(self.scope_block(Scope::Channels, &policy, &titles, cx))
+            })
+            .children(
+                toggles
+                    .into_iter()
+                    // The calendar and transcripts come from the work account's services.
+                    .filter(|(id, ..)| {
+                        capabilities.calendar() || matches!(*id, "mcp-write" | "mcp-review")
+                    })
+                    .map(|(id, title, detail, color, on, flip)| {
+                        toggle_row(id, title, detail, color, on).on_click(
+                            cx.listener(move |_, _, _, cx| agent_api::update_policy(cx, flip)),
+                        )
+                    }),
+            )
             .child(note_box(
                 if policy.review {
                     tr("settings.mcp.note_review")

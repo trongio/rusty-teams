@@ -224,7 +224,7 @@ impl ConversationView {
         let destination = Destination::of(Some(&conversation_id), &state.store);
         let refusal = if state.mode.read_only || state.mode.demo {
             Some(tr("proposal.read_only"))
-        } else if state.engine.is_none() {
+        } else if state.engine.is_none() && state.personal_session.is_none() {
             Some(tr("proposal.not_connected"))
         } else {
             None

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::Utc;
 use gpui_kit::*;
@@ -9,9 +10,12 @@ use store::{MessageRecord, OutboxTarget};
 
 use crate::agent_api::{self, ProposalEntry};
 use crate::app_state::AppState;
+use crate::backend::Engine;
 use crate::i18n::tr;
 use crate::notice::short_error;
-use crate::outbox::{deliver, new_outbox_id, outbox_record};
+use crate::outbox::{
+    deliver, deliver_personal, new_outbox_id, outbox_record, refresh_personal_conversation,
+};
 use crate::rows::{api_reaction, reaction_glyph, reply_excerpt};
 use crate::runtime;
 use crate::views::attachment_tray::Destination;
@@ -36,15 +40,22 @@ pub fn install(state: Entity<AppState>, cx: &mut App) {
     .detach();
 }
 
-fn live_engine(
-    state: &Entity<AppState>,
-    cx: &App,
-) -> Option<std::sync::Arc<crate::backend::Engine>> {
+/// The connection a direct write goes out over.
+enum Link {
+    Work(Arc<Engine>),
+    Personal(session::Session),
+}
+
+fn live_link(state: &Entity<AppState>, cx: &App) -> Option<Link> {
     let state = state.read(cx);
+    if state.mode.read_only || state.mode.demo {
+        return None;
+    }
     state
         .engine
         .clone()
-        .filter(|_| !state.mode.read_only && !state.mode.demo)
+        .map(Link::Work)
+        .or_else(|| state.writable_personal_session().map(Link::Personal))
 }
 
 fn message(
@@ -97,7 +108,7 @@ fn route(in_channel: bool, target_message: Option<MessageRecord>) -> Route {
 fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) {
     let conversation_id = entry.proposal.conversation_id.clone();
     let destination = Destination::of(Some(&conversation_id), &state.read(cx).store);
-    let Some(engine) = live_engine(state, cx).filter(|_| !needs_upload(&entry, destination)) else {
+    let Some(link) = live_link(state, cx).filter(|_| !needs_upload(&entry, destination)) else {
         agent_api::hold_for_review(&conversation_id, cx);
         return;
     };
@@ -138,16 +149,35 @@ fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) {
         state.outbox_changed(conversation_id.clone(), cx)
     });
     let receiver = runtime::spawn({
-        let conversation_id = conversation_id.clone();
+        let (conversation_id, sent_store) = (conversation_id.clone(), store.clone());
         async move {
-            deliver(
-                &engine,
-                &conversation_id,
-                target,
-                thread_root_id.as_deref(),
-                &outgoing,
-            )
-            .await
+            match link {
+                Link::Work(engine) => {
+                    deliver(
+                        &engine,
+                        &conversation_id,
+                        target,
+                        thread_root_id.as_deref(),
+                        &outgoing,
+                    )
+                    .await
+                }
+                Link::Personal(session) => {
+                    let sent = deliver_personal(
+                        &session,
+                        &sent_store,
+                        &conversation_id,
+                        target,
+                        &outgoing,
+                    )
+                    .await;
+                    if sent.is_ok() {
+                        refresh_personal_conversation(&session, &sent_store, &conversation_id)
+                            .await;
+                    }
+                    sent
+                }
+            }
         }
     });
     let state = state.downgrade();
@@ -178,7 +208,7 @@ fn add_reaction(
         reaction.conversation_id.clone(),
         reaction.message_id.clone(),
     );
-    let Some(engine) = live_engine(state, cx) else {
+    let Some(link) = live_link(state, cx) else {
         agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
         reacting.borrow_mut().remove(&reaction.id);
         return;
@@ -198,9 +228,20 @@ fn add_reaction(
     let receiver = runtime::spawn({
         let (conversation_id, message_id) = (conversation_id.clone(), message_id.clone());
         async move {
-            engine
-                .set_reaction(&conversation_id, &message_id, &reaction_type)
+            match link {
+                Link::Work(engine) => engine
+                    .set_reaction(&conversation_id, &message_id, &reaction_type)
+                    .await
+                    .map_err(|error| short_error(&error)),
+                Link::Personal(session) => chatsvc::personal::set_reaction(
+                    &chatsvc::personal::messages(&session),
+                    &conversation_id,
+                    &message_id,
+                    &reaction_type,
+                )
                 .await
+                .map_err(|error| error.to_string()),
+            }
         }
     });
     cx.spawn(async move |cx| {

@@ -1339,12 +1339,7 @@ impl AppState {
         .detach();
     }
 
-    fn request_personal_images(
-        &mut self,
-        session: session::Session,
-        images: Vec<ImageRef>,
-        cx: &mut Context<Self>,
-    ) {
+    fn personal_images(&mut self) -> Option<Arc<store::ImageFileCache>> {
         if self.personal_image_cache.is_none() {
             self.personal_image_cache =
                 crate::backend::image_directory(&self.account).and_then(|directory| {
@@ -1353,7 +1348,47 @@ impl AppState {
                         .map(Arc::new)
                 });
         }
-        let Some(cache) = self.personal_image_cache.clone() else {
+        self.personal_image_cache.clone()
+    }
+
+    /// The file of a picture in a personal OneDrive in its full size, downloaded when it is not
+    /// cached yet. A format the app cannot decode comes as its preview.
+    pub fn personal_picture(
+        &mut self,
+        card: &teams_core::FileCard,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<std::path::PathBuf, String>> {
+        let Some((preview, original)) = card.viewer_image() else {
+            return Task::ready(Err("not a picture".to_owned()));
+        };
+        let image = original.unwrap_or(preview);
+        if let Some(entry) = self.directory.image(&image.url) {
+            return Task::ready(Ok(entry.path.clone()));
+        }
+        let (Some(session), Some(cache)) = (self.personal_session.clone(), self.personal_images())
+        else {
+            return Task::ready(Err("not connected".to_owned()));
+        };
+        if let Some(path) = cache.path(image.key()) {
+            return Task::ready(Ok(path));
+        }
+        let key = image.key().to_owned();
+        let receiver = app_base::runtime::spawn(async move {
+            download_personal_image(&session, &cache, &key).await
+        });
+        cx.spawn(async move |_, _| match receiver.await {
+            Ok(result) => result,
+            Err(error) => Err(error.to_string()),
+        })
+    }
+
+    fn request_personal_images(
+        &mut self,
+        session: session::Session,
+        images: Vec<ImageRef>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cache) = self.personal_images() else {
             let failed: Vec<String> = images.iter().map(|image| image.url.clone()).collect();
             for url in &failed {
                 self.directory.mark_image_failed(url);
@@ -2210,6 +2245,11 @@ impl AppState {
     }
 
     pub fn apply(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
+        if let BackendEvent::Core(core) = &event
+            && self.personal_session.is_some()
+        {
+            crate::agent_api::personal_event(core, cx);
+        }
         match event {
             BackendEvent::Connection(connection) => {
                 // A later "sign in again" from another scope must not hide the personal-account stop.
@@ -2425,6 +2465,8 @@ impl AppState {
             }
             BackendEvent::PersonalSession(session) => {
                 self.personal_session = Some(session.clone());
+                let images = self.personal_images();
+                crate::agent_api::personal_ready(session.clone(), images, cx);
                 if std::mem::take(&mut self.custom_emoji_deferred) {
                     // Release any pending shortcode and the picker's loading indicator.
                     cx.emit(AppEvent::CustomEmoji);
@@ -2596,7 +2638,7 @@ fn personal_public_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-async fn download_personal_image(
+pub(crate) async fn download_personal_image(
     session: &session::Session,
     cache: &store::ImageFileCache,
     key: &str,

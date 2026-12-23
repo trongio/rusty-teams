@@ -14,7 +14,10 @@ pub struct Capabilities {
     pub personal_calendar_graph: bool,
     pub personal_onedrive_graph: bool,
     pub personal_calling: bool,
-    pub mcp_agents: bool,
+    /// The local MCP server and its settings.
+    pub mcp: bool,
+    /// Agents the app itself starts: the rail entry, their settings and runs.
+    pub agents: bool,
 }
 
 impl Capabilities {
@@ -30,10 +33,11 @@ impl Capabilities {
                 personal_calendar_graph: false,
                 personal_onedrive_graph: false,
                 personal_calling: false,
-                mcp_agents: true,
+                mcp: true,
+                agents: true,
             },
             // Personal product path: work-only chrome stays off. Chat list/read/send are
-            // capture-proven; calendar, calling and MCP stay gated.
+            // capture-proven, and MCP builds on them; calendar and calling stay gated.
             TeamsContext::Personal => Self {
                 context,
                 teams_and_channels: false,
@@ -44,7 +48,8 @@ impl Capabilities {
                 personal_calendar_graph: false,
                 personal_onedrive_graph: false,
                 personal_calling: false,
-                mcp_agents: false,
+                mcp: true,
+                agents: false,
             },
         }
     }
@@ -75,7 +80,8 @@ mod tests {
         let caps = Capabilities::personal();
         assert!(!caps.teams_and_channels);
         assert!(!caps.guest_orgs);
-        assert!(!caps.mcp_agents);
+        assert!(caps.mcp);
+        assert!(!caps.agents);
         assert!(caps.personal_chat);
         assert!(!caps.calendar());
         assert!(!caps.calls());
@@ -85,7 +91,8 @@ mod tests {
     fn work_keeps_existing_surfaces() {
         let caps = Capabilities::work();
         assert!(caps.teams_and_channels);
-        assert!(caps.mcp_agents);
+        assert!(caps.mcp);
+        assert!(caps.agents);
         assert!(caps.calendar());
         assert!(caps.calls());
     }
