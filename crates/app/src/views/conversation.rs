@@ -586,6 +586,7 @@ impl ConversationView {
         let conversation_id = self.conversation_id().unwrap_or_default();
         let (key, cards) = (message_key.to_owned(), files.to_vec());
         let (preview_cards, preview_view, preview_key) = (cards.clone(), view.clone(), key.clone());
+        let (copy_cards, copy_view) = (cards.clone(), view.clone());
         let open_urls: Vec<&str> = files.iter().map(|card| card.open_url.as_str()).collect();
         FileActions {
             states: self
@@ -601,6 +602,14 @@ impl ConversationView {
                     this.activate_file(&conversation_id, &key, card, DownloadSource::Share, cx)
                 })
                 .ok();
+            }),
+            copy: Rc::new(move |index, cx| {
+                let Some(card) = copy_cards.get(index).cloned() else {
+                    return;
+                };
+                copy_view
+                    .update(cx, |this, cx| this.copy_picture_file(&card, cx))
+                    .ok();
             }),
             preview: Rc::new(move |index, window, cx| {
                 let Some(card) = preview_cards.get(index).cloned() else {
@@ -623,6 +632,38 @@ impl ConversationView {
             }),
             click_downloads,
         }
+    }
+
+    fn copy_picture_file(&mut self, card: &FileCard, cx: &mut Context<Self>) {
+        let file = self
+            .app
+            .update(cx, |state, cx| state.personal_picture(card, cx));
+        cx.spawn(async move |this, cx| {
+            let image = match file.await {
+                Ok(path) => {
+                    cx.background_spawn(
+                        async move { super::image_viewer::clipboard_image(&path, 0) },
+                    )
+                    .await
+                }
+                Err(error) => {
+                    log::warn!("picture not copied: {error}");
+                    None
+                }
+            };
+            this.update(cx, |this, cx| {
+                let notice = match image {
+                    Some(image) => {
+                        image.write(cx);
+                        "image_viewer.image_copied"
+                    }
+                    None => "image_viewer.unavailable",
+                };
+                this.show_notice(&tr(notice), cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Opens a picture in the image viewer (in the browser before the app is connected) and a file of

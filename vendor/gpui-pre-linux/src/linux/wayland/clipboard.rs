@@ -135,6 +135,30 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 }
 
+/// The mime types `item` can be handed out as: its pictures, and the text types when it has text.
+pub(crate) fn offered_mime_types(item: &ClipboardItem) -> Vec<&'static str> {
+    let images = item.entries.iter().filter_map(|entry| match entry {
+        ClipboardEntry::Image(image) => Some(image.format.mime_type()),
+        _ => None,
+    });
+    let mut types: Vec<&'static str> = images.collect();
+    if types.is_empty() || item.text().is_some() {
+        types.extend(TEXT_MIME_TYPES);
+    }
+    types
+}
+
+fn bytes_for(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
+    let image = item.entries.iter().find_map(|entry| match entry {
+        ClipboardEntry::Image(image) if image.format.mime_type() == mime_type => Some(image),
+        _ => None,
+    });
+    match image {
+        Some(image) => Some(image.bytes.clone()),
+        None => item.text().map(String::into_bytes),
+    }
+}
+
 impl Clipboard {
     pub fn new(connection: Connection, loop_handle: LoopHandle<'static, ()>) -> Self {
         Self {
@@ -174,9 +198,13 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        if let Some(bytes) = self
+            .contents
+            .as_ref()
+            .and_then(|contents| bytes_for(contents, &mime_type))
+        {
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -227,6 +255,15 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // The other program made this pipe and may have left it blocking. A picture is larger than a
+        // pipe holds, so a blocking write would stop the window until that program has read it.
+        let raw = fd.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(
@@ -253,5 +290,25 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_picture_is_offered_and_sent_as_a_picture() {
+        let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]));
+        assert_eq!(offered_mime_types(&item), ["image/png"]);
+        assert_eq!(bytes_for(&item, "image/png"), Some(vec![1, 2, 3]));
+        assert_eq!(bytes_for(&item, "text/plain"), None);
+    }
+
+    #[test]
+    fn copied_text_is_offered_as_text_only() {
+        let item = ClipboardItem::new_string("hi".to_owned());
+        assert_eq!(offered_mime_types(&item), TEXT_MIME_TYPES);
+        assert_eq!(bytes_for(&item, "UTF8_STRING"), Some(b"hi".to_vec()));
     }
 }

@@ -96,7 +96,10 @@ pub fn with_image_menu(
     image_context_menu(frame, actions)
 }
 
-fn image_context_menu(frame: Stateful<Div>, actions: ImageMenuActions) -> impl IntoElement {
+pub(super) fn image_context_menu(
+    frame: Stateful<Div>,
+    actions: ImageMenuActions,
+) -> impl IntoElement {
     frame
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .context_menu(move |popup, _, _| fill_image_menu(popup, &actions))

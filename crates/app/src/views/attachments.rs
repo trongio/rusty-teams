@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use teams_core::{FileCard, FileKind, ImageRef, external_image_url};
 
-use super::image_menu::{ImageShare, with_image_menu};
+use super::image_menu::{ImageMenuActions, ImageShare, image_context_menu, with_image_menu};
 use super::widgets::{icon, symbol};
 use crate::data::Directory;
 use crate::downloads::{self, DownloadState};
@@ -50,6 +50,8 @@ pub struct ImageActions {
 pub struct FileActions {
     pub states: Vec<Option<DownloadState>>,
     pub activate: FileActivate,
+    /// Puts the picture of a card with a [`FileCard::viewer_image`] on the clipboard.
+    pub copy: FileActivate,
     pub preview: FilePreview,
     /// A click on the card opens a picture in the viewer, downloads any other file, and the arrow opens the browser. Personal accounts
     /// only: their OneDrive links ask for another sign-in there.
@@ -308,6 +310,25 @@ fn save_button(
     }
 }
 
+fn copy_button(id: String, index: usize, copy: FileActivate) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(id.into()))
+        .size(px(SAVE_BUTTON_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(SAVE_BUTTON_RADIUS))
+        .cursor_pointer()
+        .hover(|button| button.bg(theme::row_hover()))
+        .tooltip(|window, cx| Tooltip::new(tr("image_menu.copy")).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            copy(index, cx);
+        })
+        .child(symbol("content_copy", 16., theme::text_muted()))
+}
+
 fn file_preview(card: &FileCard, id: &str, directory: &Directory) -> Option<Stateful<Div>> {
     let image = card.preview().and_then(|preview| {
         directory
@@ -390,6 +411,17 @@ fn file_view(
         .filter(|_| !card.open_url.is_empty() && card.kind != FileKind::Loop)
         .map(|actions| save_button(state, format!("{id}-save"), index, actions.activate.clone()));
     let preview = file_preview(card, &id, directory);
+    let picture = actions.filter(|_| card.viewer_image().is_some());
+    let copy =
+        picture.map(|actions| copy_button(format!("{id}-copy"), index, actions.copy.clone()));
+    let picture_menu = picture.map(|actions| {
+        let (copy, download) = (actions.copy.clone(), actions.activate.clone());
+        ImageMenuActions {
+            copy: Rc::new(move |cx| copy(index, cx)),
+            download: Rc::new(move |cx| download(index, cx)),
+            share: None,
+        }
+    });
     let download = actions
         .filter(|actions| {
             actions.click_downloads && !card.open_url.is_empty() && card.kind != FileKind::Loop
@@ -445,8 +477,9 @@ fn file_view(
                 ),
         )
         .child(open_link)
+        .children(copy)
         .children(button);
-    v_flex()
+    let view = v_flex()
         .id(ElementId::Name(id.into()))
         .relative()
         .overflow_hidden()
@@ -485,8 +518,11 @@ fn file_view(
                 Some(download) => download(index, cx),
                 None => app_base::open_link::open_url(cx, &url),
             }
-        })
-        .into_any_element()
+        });
+    match picture_menu {
+        Some(actions) => image_context_menu(view, actions).into_any_element(),
+        None => view.into_any_element(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

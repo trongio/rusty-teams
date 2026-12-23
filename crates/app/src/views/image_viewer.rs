@@ -159,7 +159,7 @@ fn rotated_png(path: &Path, quarter_turns: u8) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn clipboard_image(path: &Path, quarter_turns: u8) -> Option<ClipboardImage> {
+pub(super) fn clipboard_image(path: &Path, quarter_turns: u8) -> Option<ClipboardImage> {
     let bytes = if quarter_turns != 0 {
         rotated_png(path, quarter_turns)?
     } else {
