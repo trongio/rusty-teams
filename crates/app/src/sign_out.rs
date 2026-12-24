@@ -22,14 +22,18 @@ use crate::app_state::AppState;
 const MARKER_FILE: &str = "sign-out-pending";
 /// Account files and folders in the data folder, besides the cache databases. Both contexts are
 /// covered: a personal sign-in keeps its images and its `account-context.json` too.
-const ACCOUNT_ENTRIES: [&str; 7] = [
+const ACCOUNT_ENTRIES: [&str; 11] = [
     app_base::orgs::ORGS_FILE,
-    app_base::account_context::CONTEXT_FILE,
-    app_base::account_context::OS_SSO_REFUSED_FILE,
+    state::account_context::CONTEXT_FILE,
+    "account-context.json.tmp",
+    "account-context.json.bak",
+    state::account_context::OS_SSO_REFUSED_FILE,
     "images",
     "images-personal",
     "banners",
     crate::views::image_viewer::PICTURE_FOLDER,
+    crate::views::image_viewer::PERSONAL_PICTURE_FOLDER,
+    state::work_sign_out::WORK_SIGN_OUT_FILE,
 ];
 /// Every org's cache: `cache.sqlite3`, `cache-<tenant id>.sqlite3` and their `-wal`/`-shm`.
 const CACHE_PREFIX: &str = "cache";
@@ -209,7 +213,7 @@ fn remove_account(account: &Account, data_dir: &Path) -> Vec<String> {
 
 /// Up to 0.10 the login was kept in hidden browser profiles next to the data folder.
 fn old_browser_profiles(account: &Account, parent: &Path) -> Vec<PathBuf> {
-    use app_base::account_context::TeamsContext;
+    use state::account_context::TeamsContext;
     [TeamsContext::Work, TeamsContext::Personal]
         .into_iter()
         .flat_map(|context| {

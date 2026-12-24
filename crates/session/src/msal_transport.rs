@@ -74,7 +74,7 @@ impl Transport for NativeMsalTransport {
         Box::pin(async { Ok(()) })
     }
 
-    fn diagnose(&self) -> BoxFuture<'_, Result<Diagnosis>> {
+    fn diagnose(&self, _apps: &'static [crate::app::App]) -> BoxFuture<'_, Result<Diagnosis>> {
         let credential = self.credential.clone();
         Box::pin(async move {
             let has_credential = credential.read().await.is_some();
@@ -131,7 +131,7 @@ mod tests {
     async fn diagnose_reports_login_pending_without_credential() {
         let client = Arc::new(MsalClient::new().unwrap());
         let transport = NativeMsalTransport::new(client);
-        let diag = transport.diagnose().await.unwrap();
+        let diag = transport.diagnose(&[crate::app::App::Teams]).await.unwrap();
         assert!(diag.login_pending);
         assert!(!diag.app_tab_open);
     }
@@ -145,7 +145,7 @@ mod tests {
             home_tenant: "tid".into(),
         };
         let transport = NativeMsalTransport::with_credential(client, credential);
-        let diag = transport.diagnose().await.unwrap();
+        let diag = transport.diagnose(&[crate::app::App::Teams]).await.unwrap();
         assert!(!diag.login_pending);
         assert!(!diag.app_tab_open);
     }

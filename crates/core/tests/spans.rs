@@ -299,6 +299,7 @@ fn table_rows_and_header() {
         ),
         vec![Span::Table {
             header_rows: 1,
+            merged: Vec::new(),
             aligns: vec![],
             rows: vec![
                 vec![vec![text("Area")], vec![text("Owner")]],
@@ -588,6 +589,7 @@ fn org_emoji_keep_their_image_and_name() {
             Span::CustomEmoji {
                 name: "crying_cat".to_owned(),
                 url: source.to_owned(),
+                glyph: None,
             },
         ]
     );

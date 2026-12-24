@@ -1,24 +1,28 @@
 pub(crate) mod chat_list_resize;
+mod meeting_banner;
+mod navigation;
 pub(crate) mod rail_flyout;
 mod team_keys;
 
 use crate::i18n::{tr, tr_with};
 use std::sync::Arc;
 
-use gpui_kit::component::{elevation, h_flex, v_flex};
+use gpui_kit::component::{WindowExt as _, elevation, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::actions::{NewChat, OpenSwitcher, ReplyToHovered, ToggleCallMute};
+use super::actions::{NewChat, OpenSearch, OpenSwitcher, ReplyToHovered, ToggleCallMute};
 use super::activity_panel::{ActivityPanel, ActivityPanelEvent};
+use super::app_hooks::{AppHooks, UserInputHandle, pop_out_conversation};
 use super::calendar_event_dialog::{EventPeek, EventPeekEvent};
 use super::calendar_view::CalendarView;
-use super::call_pop_out::zoom_listener;
+use super::call_pop_out::on_share_view_keys;
 use super::calls_page::CallsPage;
 use super::chat_pop_out;
 use super::cold_start_email::ColdStartEmailPrompt;
-use super::connection_banner::render_connection_banner;
-use super::conversation::{ConversationView, hosted_conversation};
+use super::connection_banner::{render_connection_banner, render_pending_call_banner};
+use super::conversation::{ConversationView, any_unsent_message, hosted_conversation};
 use super::dialog_overlay::render_task_dialog;
+use super::downloads_dialog::downloads_button;
 use super::forward_dialog::{ForwardDialog, ForwardDialogEvent};
 use super::lightbox::Lightbox;
 use super::manage_team_page::ManageTeamPage;
@@ -26,30 +30,32 @@ use super::notice_toast::NoticeToasts;
 use super::profile_card::{ProfileCard, ProfileCardEvent};
 use super::quick_view_pane::{QuickViewEvent, QuickViewPane};
 use super::rail::RailView;
+use super::search_page::SearchPageView;
 use super::shortcuts::{
-    ClearChatFilters, DeclineCall, FilterMeetingChats, FilterMutedChats, FilterNonMeetingChats,
-    FilterUnreadChats, FindInChat, HangUpCall, JoinMeetingFromToast, JumpToLastReadOrNewest,
-    NextConversation, OpenActivity, OpenAgents, OpenCalendar, OpenCallsTab, OpenChannelsTab,
-    OpenChatFilter, OpenChatsTab, OpenLobbyList, OpenSaved, OpenSettings, PopOutSelectedChat,
-    PreviousConversation, PushToTalk, Scope, ShowShortcuts, StartAudioCall, StartVideoCall,
-    ToggleCallCamera, ToggleCallHand, ToggleCallShare, ZoomIn, ZoomOut, ZoomReset, ZoomShareIn,
-    ZoomShareOut, ZoomShareReset,
+    ClearChatFilters, CollapseAllSections, DeclineCall, FilterMeetingChats, FilterMutedChats,
+    FilterNonMeetingChats, FilterUnreadChats, FindInChat, GoBack, GoForward, HangUpCall,
+    JoinMeetingFromToast, JumpToLastReadOrNewest, MarkAllRead, NextConversation, OpenActivity,
+    OpenAgents, OpenCalendar, OpenCallsTab, OpenChannelsTab, OpenChatFilter, OpenChatsTab,
+    OpenLobbyList, OpenSaved, OpenSettings, PopOutSelectedChat, PreviousConversation, PushToTalk,
+    Scope, ShowShortcuts, StartAudioCall, StartVideoCall, ToggleCallCamera, ToggleCallHand,
+    ToggleCallShare, ZoomIn, ZoomOut, ZoomReset, push_to_talk_modifier_held,
 };
 use super::shortcuts_dialog::{ShortcutsDialog, ShortcutsDialogEvent};
 use super::sidebar::{SidebarEvent, SidebarTab, SidebarView};
 use super::splash::{self, Phase, Splash, StartupFacts};
 use super::status_menu::{own_status_button, settings_more_button};
 use super::status_message_dialog::{StatusMessageDialog, StatusMessageDialogEvent};
-use super::switcher::{Switcher, SwitcherEvent, candidates_from};
-use super::title_bar::{mode_label, render_title_bar, update_button};
+use super::switcher::{Goal, Switcher, SwitcherEvent, candidates_from};
+use super::title_bar::{TitleSearch, mode_label, render_title_bar, update_button};
 use super::window_zoom::{WindowZoom, change_zoom};
-use crate::activity::ActivityCenter;
+use crate::activity_center::ActivityCenter;
 use crate::agents::{AgentRunsEvent, StartDialog, StartDialogEvent, StartRequest};
 use crate::app_state::{AppEvent, AppState, QuickView, Selection, selection_for_or_store};
-use crate::call::{CallMedia, CallWindows, ZoomStep};
+use crate::call::{CallMedia, CallWindows};
 use crate::chat_filter::ChatFilterPill;
+use crate::nav_history::{Direction, NavHistory};
 use crate::notice::NoticeAction;
-use crate::notify::NotificationCenter;
+use crate::notify::{InAppNotifications, NotificationCenter};
 use crate::reopen_view::{self, LastView};
 use crate::settings::{SettingsDialog, SettingsDialogEvent};
 use crate::settings_section::SettingsSection;
@@ -82,6 +88,7 @@ pub fn bind_keys(cx: &mut App) {
             Scope::OutsideComposer,
             Scope::GlobalOverTextFields,
             Scope::OutsideTextFields,
+            Scope::OutsideMacTextFields,
         ],
     );
 }
@@ -102,13 +109,26 @@ pub struct Startup {
     pub launched_by_autostart: bool,
 }
 
-pub struct UserInputHandle(pub Arc<UserInput>);
-
-impl Global for UserInputHandle {}
-
 pub fn install_globals(state: &Entity<AppState>, user_input: Arc<UserInput>, cx: &mut App) {
     cx.set_global(crate::app_state::AppHandle(state.clone()));
     cx.set_global(UserInputHandle(user_input));
+    cx.set_global(AppHooks {
+        pop_out: chat_pop_out::pop_out,
+        loaded_orgs: |cx| {
+            crate::loaded_orgs::handle(cx)
+                .map(|orgs| orgs.read(cx).states())
+                .unwrap_or_default()
+        },
+        activity_for,
+        confirm_sign_out: crate::sign_out::confirm,
+        quit_would_ask: crate::quit::would_ask,
+        request_quit: |cx| crate::quit::request(crate::quit::QuitFrom::MainWindow, cx),
+        main_window: |cx| {
+            cx.windows()
+                .into_iter()
+                .find(|handle| handle.downcast::<crate::loaded_orgs::MainRoot>().is_some())
+        },
+    });
     cx.set_global(RenderHooks {
         open_profile_link: super::profile_card::open_profile_link,
         jump_to_quoted,
@@ -128,6 +148,12 @@ fn copy_link(url: &str, cx: &mut App) {
 }
 
 fn open_link(url: &str, cx: &mut App) {
+    if let Some(handle) = cx.try_global::<crate::app_state::AppHandle>() {
+        let app = handle.0.clone();
+        if app.update(cx, |state, cx| state.open_clicked_link(url, cx)) {
+            return;
+        }
+    }
     if let Some(handle) = cx.try_global::<crate::app_state::AppHandle>() {
         let text = opening_link_text(url);
         let browser = crate::external_browser::load(&handle.0.read(cx).store);
@@ -178,6 +204,9 @@ fn watch_releases(running_tag: &'static str, cx: &mut App) {
     if !app_base::release_signature::required() {
         return;
     }
+    if !crate::linux_update::nightly(cx) {
+        crate::linux_update::clear_staged_prerelease();
+    }
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(release_feed::FIRST_CHECK_DELAY)
@@ -193,8 +222,13 @@ fn watch_releases(running_tag: &'static str, cx: &mut App) {
             let Some(paths) = updater::current_paths() else {
                 return;
             };
-            let fetch = cx.update(|cx| release_feed::fetch_update(running_tag, paths, cx));
+            let include_prereleases = cx.update(|cx| crate::linux_update::nightly(cx));
+            let fetch = cx.update(|cx| {
+                release_feed::fetch_update(running_tag, include_prereleases, paths, cx)
+            });
             match fetch.await {
+                Ok(Some(_))
+                    if cx.update(|cx| crate::linux_update::discard_unallowed_staged(cx)) => {}
                 Ok(Some(tag)) => {
                     log::info!("release {tag} downloaded, installs once the app is idle")
                 }
@@ -263,6 +297,7 @@ impl Global for LastViewWaits {}
 
 pub struct AppShell {
     state: Entity<AppState>,
+    meeting_banner: Entity<meeting_banner::MeetingBanner>,
     rail: Entity<RailView>,
     /// The rail opened from the menu button while a narrow window has folded it away.
     rail_flyout: bool,
@@ -273,6 +308,7 @@ pub struct AppShell {
     calendar: Entity<CalendarView>,
     quick_pane: Entity<QuickViewPane>,
     manage_team_page: Entity<ManageTeamPage>,
+    search_page: Entity<SearchPageView>,
     calls_page: Entity<CallsPage>,
     calendar_shown: bool,
     calls_shown: bool,
@@ -280,6 +316,7 @@ pub struct AppShell {
     conversation: Entity<ConversationView>,
     switcher: Option<Entity<Switcher>>,
     notifications: Entity<NotificationCenter>,
+    in_app_notifications: Entity<InAppNotifications>,
     _call_windows: Entity<CallWindows>,
     forward_dialog: Option<Entity<ForwardDialog>>,
     lightbox: Option<Lightbox>,
@@ -299,6 +336,15 @@ pub struct AppShell {
     /// The view the running save will store, or the last save stored.
     noted_view: Option<LastView>,
     _save_view: Option<Task<()>>,
+    /// The places this window showed, for Back and Forward.
+    history: NavHistory<navigation::Place>,
+    /// A Back or Forward step is opening its place; the changes it makes are not new places.
+    stepping: bool,
+    /// A check for a new place waits until the current changes have settled.
+    place_queued: bool,
+    /// The selection Activity was entered with: until an item there opens another conversation,
+    /// Activity is no place, as in the Teams web client.
+    activity_entered_with: Option<Option<Selection>>,
     /// This window is about to hide: the app was started into the tray.
     starting_hidden: bool,
     /// The restored tab is on screen, but the user has not seen it yet.
@@ -334,7 +380,7 @@ fn shell_event(event: &AppEvent) -> bool {
             | AppEvent::Forward
             | AppEvent::MediaViewer { .. }
             | AppEvent::StatusMessage
-            | AppEvent::CalendarEventPeek
+            | AppEvent::Calendar(_)
             | AppEvent::Settings(_)
             | AppEvent::Profile
             | AppEvent::Ring
@@ -382,6 +428,11 @@ impl AppShell {
         if self.sidebar.read(cx).tab() != SidebarTab::Calendar {
             return;
         }
+        self.show_selected_conversation(cx);
+    }
+
+    /// Leaves a page that covers the conversation, such as Calendar.
+    fn show_selected_conversation(&mut self, cx: &mut Context<Self>) {
         let selection = self.state.read(cx).selection.clone();
         let sidebar = self.sidebar.clone();
         cx.defer(move |cx| {
@@ -437,6 +488,13 @@ impl AppShell {
         let activity_panel = cx.new(|cx| ActivityPanel::new(state.clone(), activity.clone(), cx));
         let quick_pane = cx.new(|cx| QuickViewPane::new(state.clone(), activity.clone(), cx));
         let manage_team_page = cx.new(|cx| ManageTeamPage::new(state.clone(), window, cx));
+        let search_page = cx.new(|cx| SearchPageView::new(state.clone(), cx));
+        cx.subscribe_in(
+            &search_page,
+            window,
+            |this, _, event: &SwitcherEvent, window, cx| this.on_search_event(event, window, cx),
+        )
+        .detach();
         let calls_page = cx.new(|cx| CallsPage::new(state.clone(), window, cx));
         let agents_panel = crate::agents::runs_handle(cx)
             .map(|runs| cx.new(|cx| crate::agents::AgentsPanel::new(runs, cx)));
@@ -459,6 +517,13 @@ impl AppShell {
                     ActivityPanelEvent::OpenSettings => this.state.update(cx, |state, cx| {
                         state.open_settings(SettingsSection::Notifications, cx)
                     }),
+                    ActivityPanelEvent::OpenEvent { start, subjects } => {
+                        app_calendar_state::calendar(&this.state, cx).update(cx, |calendar, cx| {
+                            calendar.show_calendar_event(*start, subjects.clone(), cx)
+                        });
+                        this.sidebar
+                            .update(cx, |sidebar, cx| sidebar.show_calendar(cx));
+                    }
                     ActivityPanelEvent::Open {
                         conversation_id,
                         message_id,
@@ -510,8 +575,10 @@ impl AppShell {
             |this, _, event: &SidebarEvent, window, cx| match event {
                 SidebarEvent::RestoreFocus => this.restore_focus(window, cx),
                 SidebarEvent::TabChanged => {
+                    this.note_activity_entry(cx);
                     this.close_rail_flyout(cx);
                     this.save_view_soon(cx);
+                    this.note_place_soon(cx);
                     this.restored_tab_unseen = false;
                     if this.sidebar.read(cx).tab() == SidebarTab::Calendar {
                         this.restore_focus(window, cx);
@@ -524,6 +591,15 @@ impl AppShell {
             },
         );
         let calendar = cx.new(|cx| CalendarView::new(state.clone(), cx));
+        let calendar_state = app_calendar_state::calendar(&state, cx);
+        cx.subscribe_in(
+            &calendar_state,
+            window,
+            |this, _, _: &app_calendar_state::OpenEventCard, window, cx| {
+                this.open_calendar_event_peek(window, cx)
+            },
+        )
+        .detach();
         let rail = cx.new(|cx| RailView::new(state.clone(), activity.clone(), sidebar.clone(), cx));
         let conversation = cx.new(|cx| ConversationView::new(state.clone(), window, cx));
         let subscription =
@@ -541,6 +617,8 @@ impl AppShell {
                     this.save_view_soon(cx);
                     this.leave_calendar_on_selection(cx);
                     this.reopen_restored_thread(window, cx);
+                    // After the thread of the last run is queued to reopen: one place, with it.
+                    this.note_place_soon(cx);
                 }
                 if matches!(event, AppEvent::Jump) {
                     this.leave_calendar_on_selection(cx);
@@ -557,9 +635,6 @@ impl AppShell {
                 }
                 if matches!(event, AppEvent::StatusMessage) {
                     this.open_status_dialog(window, cx);
-                }
-                if matches!(event, AppEvent::CalendarEventPeek) {
-                    this.open_calendar_event_peek(window, cx);
                 }
                 if let AppEvent::Settings(section) = event {
                     this.open_settings(*section, window, cx);
@@ -596,6 +671,10 @@ impl AppShell {
                 (notifications, call_windows)
             }
         };
+        let in_app_notifications = {
+            let center = notifications.clone();
+            cx.new(|cx| InAppNotifications::new(center, cx))
+        };
         let user_input = cx.global::<UserInputHandle>().0.clone();
         let escape_observation = cx.observe_keystrokes(|this, event, _, cx| {
             this.user_input.touch();
@@ -610,8 +689,10 @@ impl AppShell {
         });
         let activation_observation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.state
-                    .update(cx, |state, cx| state.refresh_calendar(cx));
+                this.state.update(cx, |state, cx| {
+                    state.refresh_calendar(cx);
+                    state.refresh_requested_presence(cx);
+                });
                 this.restore_waiting_view(window, cx);
                 this.enter_restored_tab(window, cx);
             } else {
@@ -619,6 +700,9 @@ impl AppShell {
                     .update(cx, |state, cx| state.release_push_to_talk(cx));
             }
         });
+        // Start one background presence timer owned by AppState so polling continues while
+        // minimized or closed to the tray on Linux/macOS without accumulating timers on reopen.
+        state.update(cx, |state, cx| state.ensure_presence_refresh_timer(cx));
         let shell_for_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             shell_for_close
@@ -633,6 +717,7 @@ impl AppShell {
             .needs_email_prompt
             .then(|| cx.new(|cx| ColdStartEmailPrompt::new(state.clone(), window, cx)));
         let mut shell = AppShell {
+            meeting_banner: cx.new(|cx| meeting_banner::MeetingBanner::new(state.clone(), cx)),
             state,
             rail,
             rail_flyout: false,
@@ -641,6 +726,7 @@ impl AppShell {
             calendar,
             quick_pane,
             manage_team_page,
+            search_page,
             calls_page,
             calendar_shown: false,
             calls_shown: false,
@@ -648,6 +734,7 @@ impl AppShell {
             conversation,
             switcher: None,
             notifications,
+            in_app_notifications,
             _call_windows: call_windows,
             forward_dialog: None,
             lightbox: None,
@@ -663,6 +750,10 @@ impl AppShell {
             list_drag: None,
             noted_view: None,
             _save_view: None,
+            history: NavHistory::default(),
+            stepping: false,
+            place_queued: false,
+            activity_entered_with: None,
             starting_hidden: false,
             restored_tab_unseen: false,
             update: UpdateStatus::UpToDate,
@@ -696,10 +787,35 @@ impl AppShell {
         // A shutdown or log-off may end the app without a quit, so a change is saved soon after it.
         // The conversation tells when a thread opens, the sidebar when the tab changes.
         let (conversation, sidebar) = (shell.conversation.clone(), shell.sidebar.clone());
-        cx.observe(&conversation, |this, _, cx| this.save_view_soon(cx))
-            .detach();
-        cx.observe(&sidebar, |this, _, cx| this.save_view_soon(cx))
-            .detach();
+        cx.observe(&conversation, |this, _, cx| {
+            this.save_view_soon(cx);
+            this.note_place_soon(cx);
+        })
+        .detach();
+        cx.observe(&sidebar, |this, _, cx| {
+            this.save_view_soon(cx);
+            this.note_place_soon(cx);
+        })
+        .detach();
+        // Calls ring on the home org: a shell of another org shows them too. The banner changes
+        // with the pending calls and with whether a call is in progress (answering ends it).
+        let quiet_calls = |center: &NotificationCenter, cx: &App| {
+            let rings: Vec<u64> = center
+                .quiet_rings(cx)
+                .iter()
+                .map(|entry| entry.ring.ring_id)
+                .collect();
+            (rings, center.answering_ends_call(cx))
+        };
+        let mut shown_calls = quiet_calls(shell.notifications.read(cx), cx);
+        cx.observe(&shell.notifications, move |_, center, cx| {
+            let now = quiet_calls(center.read(cx), cx);
+            if now != shown_calls {
+                shown_calls = now;
+                cx.notify();
+            }
+        })
+        .detach();
         // The window can close into the tray long before the app quits.
         cx.on_app_quit(|this, cx| {
             this.save_last_view(cx);
@@ -728,7 +844,7 @@ impl AppShell {
             });
         }
         if let Some(query) = switcher_query {
-            shell.toggle_switcher(&query, window, cx);
+            shell.toggle_switcher(&query, Goal::AllResults, window, cx);
         }
         if composer_text.is_some() || reply_to_last {
             cx.defer_in(window, move |this, window, cx| {
@@ -777,11 +893,25 @@ impl AppShell {
         ) {
             return;
         }
+        if updater::updates_disabled() {
+            return;
+        }
+        let include_prereleases = crate::linux_update::nightly(cx);
+        let running_tag = app_base::version::release_tag();
+        if !include_prereleases {
+            crate::linux_update::clear_staged_prerelease();
+        }
         let Some(paths) = updater::current_paths() else {
             return;
         };
         if self.update == UpdateStatus::UpToDate {
-            if !updater::check(&paths) {
+            if !updater::check(&paths)
+                || crate::linux_update::discard_unallowed_staged(cx)
+                || running_tag.is_some_and(|tag| {
+                    app_base::release_feed::staged_update(&paths, tag, include_prereleases)
+                        .is_none()
+                })
+            {
                 return;
             }
             self.update = UpdateStatus::Ready;
@@ -794,11 +924,24 @@ impl AppShell {
         if self.update != UpdateStatus::Ready {
             return;
         }
-        let conversation = self.conversation.read(cx);
+        let demo_ready =
+            self.state.read(cx).mode.demo && std::env::var_os(DEMO_UPDATE_VARIABLE).is_some();
+        if !demo_ready
+            && (!paths.update_exe.exists()
+                || !paths.version_file.exists()
+                || crate::linux_update::discard_unallowed_staged(cx)
+                || running_tag.is_some_and(|tag| {
+                    app_base::release_feed::staged_update(&paths, tag, include_prereleases)
+                        .is_none()
+                }))
+        {
+            self.update = UpdateStatus::UpToDate;
+            cx.notify();
+            return;
+        }
         let idle = updater::is_idle(IdleInputs {
-            window_active: window.is_window_active(),
-            composer_empty: conversation.composer_is_empty(cx),
-            send_in_flight: conversation.send_in_flight(),
+            window_active: window.is_window_active() || cx.active_window().is_some(),
+            unsent_message: any_unsent_message(cx),
             in_call: crate::loaded_orgs::call_holder(cx).is_some(),
         });
         // On Linux only the user restarts: the update dialog or the title bar button.
@@ -812,6 +955,7 @@ impl AppShell {
         calendar_open: bool,
         calls_open: bool,
         conversation_covered: bool,
+        quick_view_covered: bool,
         cx: &mut Context<Self>,
     ) {
         self.state.update(cx, |state, _| {
@@ -819,6 +963,9 @@ impl AppShell {
         });
         self.conversation.update(cx, |conversation, cx| {
             conversation.set_covered(conversation_covered, cx)
+        });
+        self.quick_pane.update(cx, |pane, cx| {
+            pane.set_covered(quick_view_covered, cx);
         });
         if self.calendar_shown != calendar_open {
             self.calendar_shown = calendar_open;
@@ -839,15 +986,50 @@ impl AppShell {
         let Some(paths) = updater::current_paths() else {
             return;
         };
+        let demo_ready =
+            self.state.read(cx).mode.demo && std::env::var_os(DEMO_UPDATE_VARIABLE).is_some();
+        let include_prereleases = crate::linux_update::nightly(cx);
+        let running_tag = app_base::version::release_tag();
+        if !demo_ready
+            && (updater::updates_disabled()
+                || !paths.update_exe.exists()
+                || !paths.version_file.exists()
+                || crate::linux_update::discard_unallowed_staged(cx)
+                || running_tag.is_some_and(|tag| {
+                    app_base::release_feed::staged_update(&paths, tag, include_prereleases)
+                        .is_none()
+                }))
+        {
+            self.update = UpdateStatus::UpToDate;
+            cx.notify();
+            return;
+        }
         self.update = UpdateStatus::Installing;
         cx.notify();
+        let open_link = self
+            .state
+            .read(cx)
+            .pending_link_to_keep()
+            .map(str::to_owned);
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { updater::install_and_relaunch(&paths) })
+                .background_spawn(async move {
+                    if demo_ready {
+                        updater::install_and_relaunch(&paths, open_link.as_deref()).map(|()| true)
+                    } else {
+                        app_base::release_feed::install_allowed_staged(
+                            &paths,
+                            running_tag,
+                            include_prereleases,
+                            open_link.as_deref(),
+                        )
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => cx.quit(),
+                    Ok(true) => cx.quit(),
+                    Ok(false) => this.update = UpdateStatus::UpToDate,
                     Err(message) => this.update = UpdateStatus::Failed(message),
                 }
                 cx.notify();
@@ -997,6 +1179,8 @@ impl AppShell {
     }
 
     fn apply_open_target(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, cx| state.open_pending_link(cx));
         let Some(target) = &self.open_target else {
             return;
         };
@@ -1021,9 +1205,28 @@ impl AppShell {
         }
     }
 
+    /// The conversation on screen that "Find in this chat" can search.
+    fn searchable_conversation(&self, cx: &App) -> Option<Selection> {
+        let state = self.state.read(cx);
+        let covered = covers_conversation(self.sidebar.read(cx).tab())
+            || state.quick_view.is_some()
+            || state.manage_team.is_some()
+            || state.search_page.is_some()
+            || state.new_chat;
+        state.selection.clone().filter(|_| !covered)
+    }
+
+    /// The search field of the title bar, with the text of the results on screen.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.state.read(cx).search_page.as_ref();
+        let query = page.map_or_else(String::new, |page| page.query.clone());
+        self.toggle_switcher(&query, Goal::AllResults, window, cx);
+    }
+
     fn toggle_switcher(
         &mut self,
         initial_query: &str,
+        goal: Goal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1034,36 +1237,81 @@ impl AppShell {
         }
         self.close_lightbox(window, cx);
         let candidates = candidates_from(self.state.read(cx));
+        let open_conversation = self.searchable_conversation(cx);
         let app = self.state.clone();
-        let switcher = cx.new(|cx| Switcher::new(app, candidates, initial_query, window, cx));
+        let switcher = cx.new(|cx| {
+            Switcher::new(
+                app,
+                candidates,
+                initial_query,
+                open_conversation,
+                goal,
+                window,
+                cx,
+            )
+        });
         cx.subscribe_in(
             &switcher,
             window,
-            |this, _, event: &SwitcherEvent, window, cx| {
-                match event {
-                    SwitcherEvent::Pick(selection) => {
-                        let selection = selection.clone();
-                        this.state
-                            .update(cx, |state, cx| state.select(selection, cx));
-                    }
-                    SwitcherEvent::PickMessage(jump) => {
-                        this.state
-                            .update(cx, |state, cx| state.jump_to(jump.clone(), cx));
-                    }
-                    SwitcherEvent::PickPerson { user_id } => {
-                        let user_id = user_id.clone();
-                        this.state
-                            .update(cx, |state, cx| state.open_chat_with(&user_id, cx));
-                    }
-                    SwitcherEvent::Close => {}
-                }
-                this.switcher = None;
-                this.restore_focus(window, cx);
-                cx.notify();
-            },
+            |this, _, event: &SwitcherEvent, window, cx| this.on_search_event(event, window, cx),
         )
         .detach();
         self.switcher = Some(switcher);
+        cx.notify();
+    }
+
+    /// What a pick in the search field or on the results page opens.
+    fn on_search_event(
+        &mut self,
+        event: &SwitcherEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SwitcherEvent::Pick(selection) => {
+                let selection = selection.clone();
+                self.state
+                    .update(cx, |state, cx| state.select(selection, cx));
+            }
+            SwitcherEvent::PickMessage(jump) => {
+                self.state
+                    .update(cx, |state, cx| state.jump_to(jump.clone(), cx));
+            }
+            SwitcherEvent::PickPerson { user_id } => {
+                let user_id = user_id.clone();
+                self.state
+                    .update(cx, |state, cx| state.open_chat_with(&user_id, cx));
+            }
+            SwitcherEvent::ShowResults { query, tab } => {
+                self.state
+                    .update(cx, |state, cx| state.open_search_page(query, *tab, cx));
+            }
+            SwitcherEvent::ShowMessagesFrom { user_id, name } => {
+                self.state
+                    .update(cx, |state, cx| state.open_messages_from(user_id, name, cx));
+            }
+            SwitcherEvent::OpenLink(link) => {
+                let browser = crate::external_browser::load(&self.state.read(cx).store);
+                crate::external_browser::open_url_for_browser(cx, &browser, link);
+            }
+            SwitcherEvent::FindInConversation | SwitcherEvent::Close => {}
+        }
+        let opens_conversation = matches!(
+            event,
+            SwitcherEvent::Pick(_)
+                | SwitcherEvent::PickMessage(_)
+                | SwitcherEvent::PickPerson { .. }
+        );
+        // Picking the conversation that is selected already changes nothing that would do it.
+        if opens_conversation && covers_conversation(self.sidebar.read(cx).tab()) {
+            self.show_selected_conversation(cx);
+        }
+        self.switcher = None;
+        self.restore_focus(window, cx);
+        if matches!(event, SwitcherEvent::FindInConversation) {
+            self.conversation
+                .update(cx, |conversation, cx| conversation.open_find(window, cx));
+        }
         cx.notify();
     }
 
@@ -1119,9 +1367,10 @@ impl AppShell {
     }
 
     fn open_calendar_event_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(event) = self
-            .state
-            .update(cx, |state, _| state.take_calendar_event_peek_request())
+        let Some(event) = app_calendar_state::calendar(&self.state, cx)
+            .update(cx, |calendar, _| {
+                calendar.take_calendar_event_peek_request()
+            })
         else {
             return;
         };
@@ -1330,6 +1579,57 @@ impl AppShell {
         !quit_instead_of_close(cx)
     }
 
+    fn open_dialogs(&self, cx: &App) -> usize {
+        [
+            self.state.read(cx).task_dialog.is_some(),
+            self.forward_dialog.is_some(),
+            self.status_dialog.is_some(),
+            self.shortcuts_dialog.is_some(),
+            self.agent_dialog.is_some(),
+            self.settings_dialog.is_some(),
+        ]
+        .into_iter()
+        .filter(|open| *open)
+        .count()
+    }
+
+    /// A quick view or a team page hides the conversation and a file picker left open in it.
+    fn shows_cloud_picker(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        let hides_conversation = state.quick_view.is_some()
+            || state.manage_team.is_some()
+            || state.search_page.is_some();
+        !hides_conversation && self.conversation.read(cx).picks_cloud_files(cx)
+    }
+
+    fn covers_list(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.open_dialogs(cx) > 0
+            || in_open_menu(window)
+            || self.rail_flyout
+            || self.splash.covers_window()
+            || self.email_prompt.is_some()
+            || self.lightbox.is_some()
+            || self.switcher.is_some()
+            || self.profile_card.is_some()
+            || self.calendar_event_peek.is_some()
+            || self.shows_cloud_picker(cx)
+            || window.has_active_dialog(cx)
+    }
+
+    /// Runs a shortcut of the chat list, or passes the key on while the list is covered or closed.
+    fn act_on_list(
+        &mut self,
+        action: fn(&mut SidebarView, &mut Context<SidebarView>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.covers_list(window, cx) || !self.sidebar.read(cx).shows_list() {
+            cx.propagate();
+            return;
+        }
+        self.sidebar.update(cx, action);
+    }
+
     fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lightbox.take().is_some() {
             window.focus(&self.focus_handle, cx);
@@ -1337,7 +1637,7 @@ impl AppShell {
         }
     }
 
-    fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.lightbox {
             Some(lightbox) => {
                 let handle = lightbox.focus_handle(cx);
@@ -1463,6 +1763,7 @@ impl AppShell {
         quick_view_open: bool,
         calls_open: bool,
         manage_team_open: bool,
+        search_open: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1473,8 +1774,7 @@ impl AppShell {
             .map_or(self.state.read(cx).chat_list_width, |drag| drag.width)
             .shown(window_width);
         // The rail sits left of the lists only when the setting shows it and the window is wide.
-        let rail_shown =
-            self.state.read(cx).show_rail && !rail_collapsed(window_width);
+        let rail_shown = self.state.read(cx).show_rail && !rail_collapsed(window_width);
         let islands = h_flex()
             .debug_selector(|| "shell/islands".into())
             .flex_1()
@@ -1502,6 +1802,11 @@ impl AppShell {
                     }),
             )
             .child(match () {
+                _ if search_open => self
+                    .search_page
+                    .clone()
+                    .cached(StyleRefinement::default().flex_1().min_w_0().h_full())
+                    .into_any_element(),
                 _ if calls_open => self
                     .calls_page
                     .clone()
@@ -1524,7 +1829,7 @@ impl AppShell {
                     .into_any_element(),
                 _ => hosted_conversation(self.conversation.clone(), cx).into_any_element(),
             });
-        if show_sidebar {
+        let islands = if show_sidebar {
             self.resizable_list(islands, rail, list_width, cx)
         } else {
             // The list went away during a drag, so no release will reach the handle.
@@ -1532,23 +1837,21 @@ impl AppShell {
                 cx.defer_in(window, |this, _, cx| this.end_list_drag(cx));
             }
             islands
-        }
+        };
+        islands.relative().children(self.rail_flyout_overlay(cx))
     }
+}
+
+fn in_open_menu(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains("PopupMenu"))
 }
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let open_dialogs = [
-            self.state.read(cx).task_dialog.is_some(),
-            self.forward_dialog.is_some(),
-            self.status_dialog.is_some(),
-            self.shortcuts_dialog.is_some(),
-            self.agent_dialog.is_some(),
-            self.settings_dialog.is_some(),
-        ]
-        .into_iter()
-        .filter(|open| *open)
-        .count();
+        let open_dialogs = self.open_dialogs(cx);
         elevation::set_app_modal_layers(window, open_dialogs, cx);
         if open_dialogs > 0 {
             crate::inline_video::stop(cx);
@@ -1564,12 +1867,29 @@ impl Render for AppShell {
                 state.ensure_card_inputs(&dialog.0, &dialog.1, window, cx)
             });
         }
-        if let Some(me) = self.state.read(cx).directory.me.clone() {
+        let me_fetch = {
+            let state = self.state.read(cx);
+            state.directory.me.as_ref().and_then(|me| {
+                let needs_avatar = state.directory.needs_avatar(&me.user_id);
+                let needs_presence = state.directory.needs_presence(
+                    &me.user_id,
+                    std::time::Instant::now(),
+                    state.presence_pushed(),
+                );
+                (needs_avatar || needs_presence)
+                    .then(|| (me.user_id.clone(), needs_avatar, needs_presence))
+            })
+        };
+        if let Some((user_id, needs_avatar, needs_presence)) = me_fetch {
             let app = self.state.clone();
             cx.defer(move |cx| {
                 app.update(cx, |state, cx| {
-                    state.request_avatars(vec![me.user_id.clone()], cx);
-                    state.request_presence(vec![me.user_id], cx);
+                    if needs_avatar {
+                        state.request_avatars(vec![user_id.clone()], cx);
+                    }
+                    if needs_presence {
+                        state.request_presence(vec![user_id], cx);
+                    }
                 });
             });
         }
@@ -1590,21 +1910,26 @@ impl Render for AppShell {
         let chats_tab = self.sidebar.read(cx).tab() == SidebarTab::Chats;
         let calls_tab = self.sidebar.read(cx).tab() == SidebarTab::Calls;
         let splash = self.render_splash(window, cx);
-        let calendar_open = calendar_tab;
-        let calls_open = calls_tab;
-        let show_sidebar = !calendar_open && !calls_open;
+        let search_open = self.state.read(cx).search_page.is_some();
+        let calendar_open = calendar_tab && !search_open;
+        let calls_open = calls_tab && !search_open;
+        let show_sidebar = !calendar_open && !calls_open && !search_open;
         let quick_view_open = chats_tab && self.state.read(cx).quick_view.is_some();
         let manage_team_open =
             !calendar_tab && !calls_tab && self.state.read(cx).manage_team.is_some();
         self.sync_shown(
             calendar_open,
             calls_open,
-            calendar_open || calls_open || quick_view_open || manage_team_open,
+            calendar_open || calls_open || quick_view_open || manage_team_open || search_open,
+            calendar_open || calls_open || manage_team_open || search_open || !quick_view_open,
             cx,
         );
         // Hidden by the setting, the rail already sits in the title bar, so no menu button for it.
         let show_apps =
             (rail_folded && self.state.read(cx).show_rail).then(|| self.show_apps_button(cx));
+        let downloads = downloads_button(&self.state, window, cx);
+        let settings_more = settings_more_button(&self.state, window, cx);
+        let navigation = self.title_nav(cx);
         let state = self.state.read(cx);
         let banner = state
             .connection_banner_text()
@@ -1615,24 +1940,9 @@ impl Render for AppShell {
                     self.state.read(cx).rail_width(window_width),
                     cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |state, cx| {
-                            if state.continue_personal_sign_in(cx) {
-                                return;
+                            if !state.continue_personal_sign_in(cx) {
+                                state.retry_live(cx);
                             }
-                            #[cfg(any(target_os = "linux", target_os = "macos"))]
-                            {
-                                let signing_in = matches!(
-                                    state.connection,
-                                    crate::backend::ConnectionState::LoginRequired
-                                        | crate::backend::ConnectionState::UnsupportedAccount
-                                ) || matches!(
-                                    state.browser_sign_in,
-                                    crate::browser_sign_in::BrowserSignInState::AwaitingSignIn
-                                );
-                                if signing_in {
-                                    return;
-                                }
-                            }
-                            state.retry_live();
                         })
                     }),
                     cx.listener(|this, _, _, cx| {
@@ -1640,6 +1950,37 @@ impl Render for AppShell {
                     }),
                 )
             });
+        // With all notifications off the call card and the ringtone are gone, so the call is
+        // still shown here, quietly: every ringing call, each with its own buttons.
+        let ends_current_call = self.notifications.read(cx).answering_ends_call(cx);
+        let pending_calls: Vec<_> = self
+            .notifications
+            .read(cx)
+            .quiet_rings(cx)
+            .into_iter()
+            .map(|entry| {
+                let ring_id = entry.ring.ring_id;
+                render_pending_call_banner(
+                    ring_id,
+                    self.state.read(cx).rail_width(window_width),
+                    entry.caller_name().to_owned(),
+                    entry.subtitle(),
+                    ends_current_call.then(|| tr("notify.ends_current_call")),
+                    tr("notify.decline"),
+                    entry.accept_label(),
+                    cx.listener(move |this, _, _, cx| {
+                        this.notifications
+                            .update(cx, |center, cx| center.decline_ring(ring_id, cx));
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        this.notifications.update(cx, |center, cx| {
+                            center.accept_ring(ring_id, calling::AcceptMode::Audio, cx)
+                        });
+                    }),
+                )
+            })
+            .collect();
+        let search_query = state.search_page.as_ref().and_then(|page| page.label());
         let title_bar = render_title_bar(
             show_apps,
             crate::active_appearance::current(cx).app_icon,
@@ -1648,18 +1989,23 @@ impl Render for AppShell {
                 .name()
                 .map(|name| SharedString::from(name.to_owned())),
             mode_label(state.mode),
+            navigation,
             [
                 update_button(
                     &self.update,
                     cx.listener(|this, _, _, cx| this.restart_into_update(cx)),
                 ),
                 (!state.show_rail).then(|| self.rail.clone().into_any_element()),
-                Some(settings_more_button(&self.state)),
+                downloads,
+                Some(settings_more),
                 own_status_button(&self.state, state),
             ]
             .into_iter()
             .flatten(),
-            cx.listener(|this, _, window, cx| this.toggle_switcher("", window, cx)),
+            TitleSearch {
+                query: search_query,
+                on_open: Box::new(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
+            },
             cx.listener(|this, _, window, cx| {
                 if this.may_close(window, cx) {
                     window.remove_window();
@@ -1680,9 +2026,11 @@ impl Render for AppShell {
                 }
             },
         ));
+        let shell = on_share_view_keys(shell, &self.state);
         self.team_keys(shell, cx)
+            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| {
-                this.toggle_switcher("", window, cx);
+                this.toggle_switcher("", Goal::FirstResult, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.close_lightbox(window, cx);
@@ -1703,7 +2051,7 @@ impl Render for AppShell {
                 }
             }))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                if !event.modifiers.control {
+                if !push_to_talk_modifier_held(&event.modifiers) {
                     this.state
                         .update(cx, |state, cx| state.release_push_to_talk(cx));
                 }
@@ -1741,16 +2089,25 @@ impl Render for AppShell {
                     .update(cx, |sidebar, cx| sidebar.show_chats(cx));
             }))
             .on_action(cx.listener(|this, _: &FindInChat, window, cx| {
+                if this.switcher.is_some() {
+                    if this.searchable_conversation(cx).is_none() {
+                        return;
+                    }
+                    this.switcher = None;
+                    cx.notify();
+                }
                 this.close_lightbox(window, cx);
-                this.state
-                    .update(cx, |state, cx| state.close_quick_view(cx));
+                this.state.update(cx, |state, cx| {
+                    state.close_quick_view(cx);
+                    state.close_search_page(cx);
+                });
                 this.conversation
                     .update(cx, |conversation, cx| conversation.open_find(window, cx));
             }))
             .on_action(cx.listener(|this, _: &PopOutSelectedChat, _, cx| {
                 let selected = this.state.read(cx).selection.clone();
-                if let Some(Selection::Chat(chat_id)) = selected {
-                    chat_pop_out::pop_out_chat(&this.state, &chat_id, cx);
+                if let Some(selected) = selected {
+                    pop_out_conversation(&this.state, selected.conversation_id(), cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenChatFilter, window, cx| {
@@ -1782,6 +2139,12 @@ impl Render for AppShell {
                 this.sidebar
                     .update(cx, |sidebar, cx| sidebar.clear_filters(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &MarkAllRead, window, cx| {
+                this.act_on_list(SidebarView::mark_list_read, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CollapseAllSections, window, cx| {
+                this.act_on_list(SidebarView::collapse_list, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenChannelsTab, window, cx| {
                 this.close_lightbox(window, cx);
                 this.sidebar
@@ -1802,6 +2165,12 @@ impl Render for AppShell {
                 this.close_lightbox(window, cx);
                 this.sidebar
                     .update(cx, |sidebar, cx| sidebar.select_adjacent(Step::Next, cx));
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| {
+                this.go(Direction::Back, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| {
+                this.go(Direction::Forward, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DeclineCall, _, cx| {
                 this.state
@@ -1847,12 +2216,6 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
                 change_zoom(&this.state, WindowZoom::Reset, cx)
             }))
-            .on_action(zoom_listener::<ZoomShareIn>(&self.state, ZoomStep::In))
-            .on_action(zoom_listener::<ZoomShareOut>(&self.state, ZoomStep::Out))
-            .on_action(zoom_listener::<ZoomShareReset>(
-                &self.state,
-                ZoomStep::Reset,
-            ))
             .on_action(cx.listener(|this, _: &JumpToLastReadOrNewest, _, cx| {
                 if this.lightbox.is_some() {
                     cx.propagate();
@@ -1873,9 +2236,10 @@ impl Render for AppShell {
             .bg(theme::background())
             .window_corners(window, cx)
             .text_color(theme::text())
-            .text_size(px(14.))
+            .text_size(theme::text_body())
             .child(crate::frame_log::probe("first"))
             .child(user_activity::input_probe(self.user_input.clone()))
+            .child(navigation::side_button_probe(cx.weak_entity()))
             .child(app_ui_kit::long_press::long_press_right_click())
             .child(
                 v_flex()
@@ -1883,6 +2247,10 @@ impl Render for AppShell {
                     .size_full()
                     .child(title_bar)
                     .children(banner)
+                    .when(!self.splash.is_up(), |column| {
+                        column.child(self.meeting_banner.clone())
+                    })
+                    .children(pending_calls)
                     .child(rising_in(
                         self.islands(
                             show_sidebar,
@@ -1890,6 +2258,7 @@ impl Render for AppShell {
                             quick_view_open,
                             calls_open,
                             manage_team_open,
+                            search_open,
                             window,
                             cx,
                         ),
@@ -1898,7 +2267,6 @@ impl Render for AppShell {
                         cx,
                     )),
             )
-            .children(self.rail_flyout_overlay(cx))
             .children(splash)
             .children(self.email_prompt.clone())
             .children(self.lightbox.clone())
@@ -1911,6 +2279,7 @@ impl Render for AppShell {
             .children(self.agent_dialog.clone())
             .children(self.settings_dialog.clone())
             .children(self.profile_card.clone())
+            .child(self.in_app_notifications.clone())
             .child(crate::frame_log::probe("last"))
     }
 }

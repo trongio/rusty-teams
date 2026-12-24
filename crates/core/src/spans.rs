@@ -3,6 +3,7 @@ use scraper::{ElementRef, Html, Node};
 use crate::ams_video::video_thumbnail_url;
 use crate::jumbo::without_repeated_skin_tone;
 use crate::stored::quote_time;
+use crate::table::MergedCell;
 
 mod word_lists;
 
@@ -66,6 +67,7 @@ pub enum Span {
         /// Per column, read from the first row; empty when every column is left-aligned.
         aligns: Vec<Align>,
         rows: Vec<Vec<Vec<Span>>>,
+        merged: Vec<MergedCell>,
     },
     Image {
         hosted_content_url: String,
@@ -73,6 +75,9 @@ pub enum Span {
     CustomEmoji {
         name: String,
         url: String,
+        /// A standard Teams emoji's glyph, for text-only places such as previews. The chat still
+        /// draws its picture.
+        glyph: Option<String>,
     },
     Quote {
         message_id: Option<String>,
@@ -85,7 +90,7 @@ pub enum Span {
     },
 }
 
-const BLOCK_ELEMENTS: [&str; 17] = [
+pub(crate) const BLOCK_ELEMENTS: [&str; 17] = [
     "p",
     "div",
     "h1",
@@ -104,7 +109,7 @@ const BLOCK_ELEMENTS: [&str; 17] = [
     "table",
     "figure",
 ];
-const SKIPPED_ELEMENTS: [&str; 4] = ["script", "style", "attachment", "head"];
+pub(crate) const SKIPPED_ELEMENTS: [&str; 4] = ["script", "style", "attachment", "head"];
 const LANGUAGE_PREFIX: &str = "language-";
 const EMOJI_ITEMTYPE: &str = "schema.skype.com/Emoji";
 const REPLY_ITEMTYPE: &str = "schema.skype.com/Reply";
@@ -370,13 +375,82 @@ fn pixel_attribute(value: Option<&str>) -> Option<u32> {
         .filter(|value| *value > 0)
 }
 
-pub(crate) fn pasted_html_to_spans(html: &str) -> Vec<Span> {
+/// `None` for a table that pastes better as the clipboard's plain text.
+pub(crate) fn pasted_html_to_spans(html: &str) -> Option<Vec<Span>> {
+    let only_cells = starts_inside_table(html);
+    let spans = if only_cells {
+        pasted_fragment_to_spans(&format!("<table>{html}"))
+    } else {
+        pasted_fragment_to_spans(html)
+    };
+    match cell_count(&spans) {
+        // One cell stays part of the sentence it is pasted into.
+        0 | 1 if only_cells => Some(pasted_fragment_to_spans(html)),
+        0..=MAX_PASTED_CELLS => Some(spans),
+        _ => None,
+    }
+}
+
+/// Each cell gets its own input, so typing next to a larger table lags.
+const MAX_PASTED_CELLS: usize = 2000;
+
+fn cell_count(spans: &[Span]) -> usize {
+    let cells = |span: &Span| match span {
+        Span::Table { rows, .. } => rows.len() * rows.iter().map(Vec::len).max().unwrap_or(0),
+        _ => 0,
+    };
+    spans.iter().map(cells).sum()
+}
+
+fn pasted_fragment_to_spans(html: &str) -> Vec<Span> {
     let mut fragment = Html::parse_fragment(html);
     word_lists::normalize(&mut fragment);
     space_paragraphs(&mut fragment);
+    unmark(&mut fragment);
     let mut spans = convert_children(fragment.root_element());
     tidy(&mut spans, false);
     spans
+}
+
+/// Excel's clipboard fragment starts inside its `<table>`, and Windows hands over only the
+/// fragment. The parser drops rows and cells without a table, but adds a missing `<tr>` itself.
+fn starts_inside_table(html: &str) -> bool {
+    const TABLE_PARTS: [&str; 9] = [
+        "caption", "colgroup", "col", "thead", "tbody", "tfoot", "tr", "td", "th",
+    ];
+    first_tag(html).is_some_and(|name| {
+        let mut parts = TABLE_PARTS.iter();
+        parts.any(|part| name.eq_ignore_ascii_case(part))
+    })
+}
+
+/// The name of the tag the HTML starts with, after whitespace and comments.
+fn first_tag(html: &str) -> Option<&str> {
+    let mut rest = html.trim_start();
+    while let Some(comment) = rest.strip_prefix("<!--") {
+        rest = comment.split_once("-->")?.1.trim_start();
+    }
+    rest.strip_prefix('<')?
+        .split(|character: char| character.is_ascii_whitespace() || matches!(character, '/' | '>'))
+        .next()
+}
+
+/// Teams pastes a `<mark>` as plain text: only its own styles count, like a span's.
+fn unmark(fragment: &mut Html) {
+    let marks: Vec<_> = fragment
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|element| element.value().name() == "mark")
+        .map(|element| element.id())
+        .collect();
+    for id in marks {
+        if let Some(mut node) = fragment.tree.get_mut(id)
+            && let Node::Element(element) = node.value()
+        {
+            element.name.local = "span".into();
+        }
+    }
 }
 
 /// A bottom margin from this size reads as an empty line: Word's 8pt spacing does.
@@ -697,39 +771,165 @@ fn nested_list(element: ElementRef<'_>) -> Vec<Span> {
 }
 
 fn table(element: ElementRef<'_>) -> Span {
-    let rows: Vec<ElementRef<'_>> = element
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .filter(|row| row.value().name() == "tr" && belongs_to(*row, element))
-        .collect();
-    let rows: Vec<(bool, Vec<Vec<Span>>)> = rows
+    let rows: Vec<(bool, Vec<Option<ElementRef<'_>>>)> = rows_in_columns(element)
         .into_iter()
-        .map(|row| {
-            (
-                is_header_row(row),
-                cells_of(row).map(convert_children).collect(),
-            )
-        })
-        .filter(|(_, cells): &(bool, Vec<Vec<Span>>)| !cells.is_empty())
+        .filter(|(_, cells)| !cells.is_empty())
         .collect();
-    let aligns = first_row_aligns(element);
+    let aligns: Vec<Align> = rows.first().map_or_else(Vec::new, |(_, cells)| {
+        let align = |cell: &Option<_>| cell.map_or(Align::Left, cell_align);
+        cells.iter().map(align).collect()
+    });
+    let merged = merged_cells(&rows);
     Span::Table {
+        merged,
         header_rows: rows.iter().take_while(|(header, _)| *header).count(),
         aligns: if aligns.iter().all(|align| *align == Align::Left) {
             Vec::new()
         } else {
             aligns
         },
-        rows: rows.into_iter().map(|(_, cells)| cells).collect(),
+        rows: rows
+            .into_iter()
+            .map(|(_, cells)| {
+                let content = |cell: Option<_>| cell.map(convert_children).unwrap_or_default();
+                cells.into_iter().map(content).collect()
+            })
+            .collect(),
     }
 }
 
-fn first_row_aligns(table: ElementRef<'_>) -> Vec<Align> {
-    let first = table
+/// The cells over several places, as far as the places they cover are still in `rows`.
+fn merged_cells(rows: &[(bool, PlacedRow<'_>)]) -> Vec<MergedCell> {
+    let width = rows.iter().map(|(_, row)| row.len()).max().unwrap_or(0);
+    let free = |row: usize, column: usize| {
+        column < width
+            && rows
+                .get(row)
+                .is_some_and(|(_, row)| !matches!(row.get(column), Some(Some(_))))
+    };
+    let mut merged: Vec<MergedCell> = Vec::new();
+    for (row, (_, cells)) in rows.iter().enumerate() {
+        for (column, cell) in cells.iter().enumerate() {
+            let Some(cell) = cell else {
+                continue;
+            };
+            let wanted = span_attribute(*cell, "colspan");
+            let columns = (1..wanted.min(width))
+                .take_while(|next| free(row, column + next))
+                .count()
+                + 1;
+            let wanted = span_attribute(*cell, "rowspan");
+            let below = (1..wanted.min(rows.len())).take_while(|next| {
+                (column..column + columns).all(|column| free(row + next, column))
+            });
+            let rows = below.count() + 1;
+            if rows * columns > 1 {
+                merged.push(MergedCell {
+                    row,
+                    column,
+                    rows,
+                    columns,
+                });
+            }
+        }
+    }
+    merged
+}
+
+/// A row's cells in their columns, with `None` where a merged cell covers the place.
+type PlacedRow<'a> = Vec<Option<ElementRef<'a>>>;
+
+/// The rows of a table with cells in their columns. The flag tells the header rows.
+fn rows_in_columns<'a>(table: ElementRef<'a>) -> Vec<(bool, PlacedRow<'a>)> {
+    let mut merged = MergedCells::default();
+    let mut section = None;
+    let mut rows: Vec<_> = table
         .descendants()
         .filter_map(ElementRef::wrap)
-        .find(|row| row.value().name() == "tr" && belongs_to(*row, table));
-    first.map_or_else(Vec::new, |row| cells_of(row).map(cell_align).collect())
+        .filter(|row| row.value().name() == "tr" && belongs_to(*row, table))
+        .filter_map(|row| {
+            let parent = row.parent().map(|parent| parent.id());
+            if section != parent {
+                // A merged cell ends with its `<thead>` or `<tbody>`.
+                merged = MergedCells::default();
+                section = parent;
+            }
+            let placed = merged.place_row(row);
+            (!is_sizing_row(row)).then(|| (is_header_row(row), placed))
+        })
+        .collect();
+    drop_covered_columns(&mut rows);
+    rows
+}
+
+/// Excel ends a table with merged cells with a hidden, empty row that only sets the widths.
+fn is_sizing_row(row: ElementRef<'_>) -> bool {
+    let style = row.value().attr("style");
+    style
+        .and_then(|style| style_value(style, "display"))
+        .is_some_and(|display| display.trim().eq_ignore_ascii_case("none"))
+        && is_blank(row)
+}
+
+/// A column in which no cell starts has no width in a browser.
+fn drop_covered_columns(rows: &mut [(bool, PlacedRow<'_>)]) {
+    let mut starts = [false; MERGED_COLUMNS];
+    for (_, row) in rows.iter() {
+        for (column, cell) in row.iter().take(MERGED_COLUMNS).enumerate() {
+            starts[column] |= cell.is_some();
+        }
+    }
+    for (_, row) in rows {
+        let mut columns = 0..;
+        row.retain(|_| columns.next().and_then(|column| starts.get(column)) != Some(&false));
+    }
+}
+
+/// Merged cells count up to this column: `colspan` can say any number.
+const MERGED_COLUMNS: usize = 100;
+
+/// For how many more rows a merged cell covers each column.
+#[derive(Default)]
+struct MergedCells(Vec<usize>);
+
+impl MergedCells {
+    fn place_row<'a>(&mut self, row: ElementRef<'a>) -> Vec<Option<ElementRef<'a>>> {
+        let mut placed = Vec::new();
+        for cell in cells_of(row) {
+            let covered = self.covered_from(placed.len());
+            placed.extend(std::iter::repeat_n(None, covered));
+            self.cover(placed.len(), cell);
+            placed.push(Some(cell));
+        }
+        for rows in &mut self.0 {
+            *rows = rows.saturating_sub(1);
+        }
+        placed
+    }
+
+    fn covered_from(&self, column: usize) -> usize {
+        let columns = self.0.iter().skip(column);
+        columns.take_while(|rows| **rows > 0).count()
+    }
+
+    fn cover(&mut self, column: usize, cell: ElementRef<'_>) {
+        let end = column.saturating_add(span_attribute(cell, "colspan"));
+        let end = end.min(MERGED_COLUMNS);
+        if self.0.len() < end {
+            self.0.resize(end, 0);
+        }
+        if let Some(columns) = self.0.get_mut(column..end) {
+            columns.fill(span_attribute(cell, "rowspan"));
+        }
+    }
+}
+
+fn span_attribute(cell: ElementRef<'_>, name: &str) -> usize {
+    let value = cell.value().attr(name);
+    value
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|span| *span > 0)
+        .unwrap_or(1)
 }
 
 fn cell_align(cell: ElementRef<'_>) -> Align {
@@ -904,6 +1104,18 @@ pub fn parse_color(value: &str) -> Option<u32> {
         .or_else(|| value.strip_prefix("rgb("))
         .and_then(|rest| rest.strip_suffix(')'))
     {
+        // Fully transparent is no colour, as in a browser.
+        if arguments.split(',').nth(3).is_some_and(|alpha| {
+            let alpha = alpha.trim();
+            alpha
+                .strip_suffix('%')
+                .unwrap_or(alpha)
+                .trim()
+                .parse::<f32>()
+                == Ok(0.)
+        }) {
+            return None;
+        }
         let channels: Vec<u32> = arguments
             .split(',')
             .take(3)
@@ -926,7 +1138,7 @@ pub fn parse_color(value: &str) -> Option<u32> {
         .map(|(_, hex)| *hex)
 }
 
-const NAMED_COLORS: [(&str, u32); 14] = [
+const NAMED_COLORS: [(&str, u32); 18] = [
     ("black", 0x000000),
     ("white", 0xffffff),
     ("red", 0xff0000),
@@ -941,6 +1153,11 @@ const NAMED_COLORS: [(&str, u32); 14] = [
     ("teal", 0x008080),
     ("gray", 0x808080),
     ("grey", 0x808080),
+    // The rest of Word's highlight names.
+    ("silver", 0xc0c0c0),
+    ("navy", 0x000080),
+    ("maroon", 0x800000),
+    ("olive", 0x808000),
 ];
 
 fn code_block(element: ElementRef<'_>) -> Span {
@@ -1018,18 +1235,27 @@ fn graph_emoji_image(id: &str, name: &str) -> Option<String> {
     Some(chatsvc::custom_emoji(&format!("{name};{object}"))?.image_url())
 }
 
+/// The glyph of a standard Teams emoji, by id: its first name, or a person with skin tones such as
+/// `yes` (👍). `None` when the glyph only stands in for it (`stingray` is listed as 🙂) or is a
+/// Teams code like `(oreo)`.
+fn standard_glyph(id: &str) -> Option<String> {
+    chatsvc::reaction_glyph_for_key(id)
+        .filter(|glyph| !glyph.is_ascii())
+        .filter(|glyph| {
+            chatsvc::reaction_key(glyph).as_deref() == Some(id) || chatsvc::is_diverse_emoji(id)
+        })
+}
+
 fn push_custom_emoji(element: ElementRef<'_>, spans: &mut Vec<Span>) {
     let value = element.value();
+    let id = value.attr("itemid").or_else(|| value.attr("id"));
     // A Teams itemid already has the sendable name and object id, even if
     // the image was proxied or the alt text changed.
-    if let Some(emoji) = value
-        .attr("itemid")
-        .or_else(|| value.attr("id"))
-        .and_then(chatsvc::custom_emoji)
-    {
+    if let Some(emoji) = id.and_then(chatsvc::custom_emoji) {
         spans.push(Span::CustomEmoji {
             name: emoji.name.to_owned(),
             url: emoji.image_url(),
+            glyph: None,
         });
         return;
     }
@@ -1049,7 +1275,11 @@ fn push_custom_emoji(element: ElementRef<'_>, spans: &mut Vec<Span>) {
         })
         .and_then(|id| graph_emoji_image(id, &name));
     match fallback.or_else(|| source.map(str::to_owned)) {
-        Some(url) => spans.push(Span::CustomEmoji { name, url }),
+        Some(url) => spans.push(Span::CustomEmoji {
+            name,
+            url,
+            glyph: id.and_then(standard_glyph),
+        }),
         None if !name.is_empty() => push_text(spans, &format!(":{name}:")),
         None => {}
     }
@@ -1295,6 +1525,31 @@ mod tests {
             children.contains(&Span::Text(format!(" {expected}"))),
             "{children:?}"
         );
+    }
+
+    #[test]
+    fn a_received_mark_is_yellow_and_a_pasted_one_plain() {
+        assert_eq!(
+            html_to_spans("<mark>x</mark>"),
+            vec![Span::Colored {
+                color: None,
+                background: Some(MARK_BACKGROUND),
+                children: vec![Span::Text("x".into())],
+            }]
+        );
+        assert_eq!(
+            pasted_fragment_to_spans("<mark>x</mark>"),
+            vec![Span::Text("x".into())]
+        );
+    }
+
+    #[test]
+    fn word_highlight_names_and_transparent_colours_parse() {
+        assert_eq!(parse_color("silver"), Some(0xc0c0c0));
+        assert_eq!(parse_color("Navy"), Some(0x000080));
+        assert_eq!(parse_color("rgba(255, 255, 0, 0)"), None);
+        assert_eq!(parse_color("rgba(255, 255, 0, 0%)"), None);
+        assert_eq!(parse_color("rgba(255, 255, 0, 0.5)"), Some(0xffff00));
     }
 
     /// French sets a no-break space or a narrow one before `?`; neither becomes a plain

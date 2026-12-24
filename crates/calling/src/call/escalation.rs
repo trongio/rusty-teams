@@ -129,7 +129,9 @@ pub(super) async fn start_escalation(
         .get("mediaRenegotiation")
         .ok_or_else(|| Error::Signaling("acceptance without a mediaRenegotiation link".into()))?;
     let session = open_peer(factory, grant, &options.relay_host, with_data_channel)?;
-    let media = create_offer(&session.peer, factory, track, Layout::Conference, None).await?;
+    let media = create_offer(&session.peer, factory, track, Layout::Conference, None)
+        .await
+        .inspect_err(|_| session.peer.close())?;
     let body = renegotiation_body(
         &remote.participant,
         links,
@@ -143,7 +145,8 @@ pub(super) async fn start_escalation(
     remote
         .signaling
         .post_json("POST mediaRenegotiation", url, body)
-        .await?;
+        .await
+        .inspect_err(|_| session.peer.close())?;
     Ok(NextPeer {
         session,
         offered: Some(media),
@@ -207,6 +210,22 @@ pub(super) async fn escalate(
     }
 }
 
+/// A pending peer can already be sending local video before it is promoted.
+/// Detach its own senders without disturbing the current (or other pending) peer.
+pub(super) fn close_pending_peer(peer: &PeerConnection) {
+    for transceiver in peer.transceivers() {
+        if transceiver.direction() != RtpTransceiverDirection::Stopped
+            && matches!(
+                transceiver.receiver().track(),
+                Some(MediaStreamTrack::Video(_))
+            )
+        {
+            LocalVideo::clear_line(&transceiver);
+        }
+    }
+    peer.close();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn answer_on_new_peer(
     factory: &PeerConnectionFactory,
@@ -214,9 +233,9 @@ pub(super) async fn answer_on_new_peer(
     options: &CallOptions,
     track: &RtcAudioTrack,
     teams_offer: &str,
+    hold: bool,
     camera_on: bool,
     camera: Option<&RtcVideoTrack>,
-    share: Option<&RtcVideoTrack>,
 ) -> Result<(PeerSession, AnsweredMedia)> {
     let session = open_peer(factory, grant, &options.relay_host, false)?;
     // Keep every video mid from the mixer offer (camera, gallery, share).
@@ -231,17 +250,65 @@ pub(super) async fn answer_on_new_peer(
         &session.peer,
         Some(track),
         teams_offer,
+        None,
         video,
         None,
-        share,
+        // The screen follows once this peer has a line for it.
+        None,
         camera_on,
         None,
         true,
         true,
-        false,
+        hold,
     )
-    .await?;
+    .await
+    .inspect_err(|_| close_pending_peer(&session.peer))?;
     Ok((session, answered))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn first_replacement_answer_preserves_meeting_hold_only_on_the_wire() {
+    use libwebrtc::audio_source::native::NativeAudioSource;
+    use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+
+    let factory = devices::shared_factory();
+    let source = NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, 100);
+    let microphone = factory.create_audio_track("microphone", source);
+    let options = CallOptions {
+        relay_host: "127.0.0.1".into(),
+        ..Default::default()
+    };
+    let grant = RelayGrant {
+        credentials: crate::relay::RelayCredentials {
+            realm: String::new(),
+            username: "test".into(),
+            password: "test".into(),
+        },
+        expires_in_seconds: 60,
+    };
+    for held in [true, false] {
+        let (session, answered) = answer_on_new_peer(
+            &factory,
+            &grant,
+            &options,
+            &microphone,
+            include_str!("../../tests/fixtures/teams_p2p_offer.sdp"),
+            held,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let local = session
+            .peer
+            .current_local_description()
+            .unwrap()
+            .to_string();
+        session.peer.close();
+        assert_eq!(is_hold(&answered.answer_sdp).unwrap(), held);
+        assert!(!is_hold(&local).unwrap());
+    }
 }
 
 pub(super) fn video_lines_from_answer(
@@ -254,6 +321,7 @@ pub(super) fn video_lines_from_answer(
     Some(VideoLines { camera, share })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_media_answer(
     session: &mut PeerSession,
     remote: &RemoteCall,
@@ -261,6 +329,8 @@ pub(super) async fn send_media_answer(
     reply_links: &BTreeMap<String, String>,
     answered: &AnsweredMedia,
     media_leg_id: &str,
+    sharing: ShareModality,
+    direct_share: Option<String>,
 ) -> Result<(BTreeMap<String, String>, String)> {
     let url = reply_links
         .get("mediaAnswer")
@@ -270,6 +340,7 @@ pub(super) async fn send_media_answer(
         links,
         &answered.answer_sdp,
         media_leg_id,
+        sharing,
     );
     let tag = body["mediaAnswer"]["links"]["mediaAcknowledgement"]
         .as_str()
@@ -278,7 +349,7 @@ pub(super) async fn send_media_answer(
         .signaling
         .post_json_body("POST mediaAnswer", url, body)
         .await;
-    session.note_answer(tag, &response);
+    session.note_answer(tag, direct_share, &response);
     let response = response?;
     Ok((nested_links(&response), object_keys(&response)))
 }
@@ -377,7 +448,7 @@ pub(super) fn tell_bound_camera(
     remote: &RemoteCall,
     links: &BTreeMap<String, String>,
     local_video: &LocalVideo,
-    request_id: &mut u32,
+    requests: &mut DescriptionRequests,
     timeline: &Timeline,
 ) {
     let mid = local_video
@@ -387,22 +458,9 @@ pub(super) fn tell_bound_camera(
         remote,
         links,
         MediaDescription::camera_line(mid, local_video.camera_on()),
-        request_id,
+        requests,
         timeline,
     );
-}
-
-pub(super) fn tell_bound_share(
-    remote: &RemoteCall,
-    links: &BTreeMap<String, String>,
-    local_video: &LocalVideo,
-    request_id: &mut u32,
-    timeline: &Timeline,
-) {
-    if !local_video.share_live() {
-        return;
-    }
-    tell_share_update(remote, links, local_video, request_id, timeline);
 }
 
 /// Only a line we send on: Teams ends the call for a receive-only one.
@@ -410,29 +468,44 @@ pub(super) fn tell_share_update(
     remote: &RemoteCall,
     links: &BTreeMap<String, String>,
     local_video: &LocalVideo,
-    request_id: &mut u32,
+    replace_existing: bool,
+    requests: &mut DescriptionRequests,
     timeline: &Timeline,
-) {
-    match mixer_share_update(local_video) {
+) -> Option<u32> {
+    match mixer_share_update(local_video, replace_existing) {
         Some(description) => {
-            tell_media_descriptions(remote, links, description, request_id, timeline)
+            tell_media_descriptions(remote, links, description, requests, timeline)
         }
-        None => timeline.record(
-            "updateMediaDescriptions skipped",
-            "the share line only receives",
-        ),
+        None => {
+            timeline.record(
+                "updateMediaDescriptions skipped",
+                "the share line only receives",
+            );
+            None
+        }
     }
 }
 
-pub(super) fn mixer_share_update(video: &LocalVideo) -> Option<MediaDescription> {
+pub(super) fn mixer_share_update(
+    video: &LocalVideo,
+    replace_existing: bool,
+) -> Option<MediaDescription> {
     video
         .share_sending()
-        .then(|| mixer_share_description(video))
+        .then(|| mixer_share_description(video, replace_existing))
 }
 
-pub(super) fn mixer_share_description(video: &LocalVideo) -> MediaDescription {
+pub(super) fn mixer_share_description(
+    video: &LocalVideo,
+    replace_existing: bool,
+) -> MediaDescription {
     let mid = video.share_mid().unwrap_or_else(|| SHARE_MID.to_owned());
-    MediaDescription::share_line(mid, video.share_live())
+    let description = MediaDescription::share_line(mid, video.share_live());
+    if replace_existing {
+        description.with_replacement()
+    } else {
+        description
+    }
 }
 
 pub(super) async fn camera_devices(mode: VideoMode) -> Vec<CameraDevice> {
@@ -440,6 +513,7 @@ pub(super) async fn camera_devices(mode: VideoMode) -> Vec<CameraDevice> {
         VideoMode::Pattern => vec![CameraDevice {
             key: "pattern".into(),
             name: "Test pattern".into(),
+            dshow_alias: None,
         }],
         VideoMode::Off => Vec::new(),
         VideoMode::Platform => tokio::task::spawn_blocking(list_cameras)
@@ -453,26 +527,63 @@ pub(super) fn refresh_cameras(
     mode: VideoMode,
     timeline: Timeline,
 ) {
-    tokio::spawn(async move {
-        let started = Instant::now();
-        let cameras = camera_devices(mode).await;
-        timeline.record(
-            "camera list",
-            format!(
-                "{} camera(s) in {} ms",
-                cameras.len(),
-                started.elapsed().as_millis()
-            ),
-        );
-        let _ = updates.send(CallUpdate::Cameras(cameras));
-    });
+    tokio::spawn(async move { send_cameras(&updates, mode, &timeline).await });
 }
 
-pub(super) const SHARE_THUMBNAIL_WINDOWS: usize = 12;
+async fn send_cameras(
+    updates: &mpsc::UnboundedSender<CallUpdate>,
+    mode: VideoMode,
+    timeline: &Timeline,
+) {
+    let started = Instant::now();
+    let cameras = camera_devices(mode).await;
+    timeline.record(
+        "camera list",
+        format!(
+            "{} camera(s) in {} ms",
+            cameras.len(),
+            started.elapsed().as_millis()
+        ),
+    );
+    let _ = updates.send(CallUpdate::Cameras(cameras));
+}
 
-pub(super) const SHARE_THUMBNAIL_WIDTH: u32 = 320;
+/// Lists the cameras again when one is plugged in or out during the call.
+/// Teardown aborts the task with the other video tasks.
+pub(super) fn watch_cameras(
+    updates: mpsc::UnboundedSender<CallUpdate>,
+    mode: VideoMode,
+    timeline: Timeline,
+) -> Option<JoinHandle<()>> {
+    if mode != VideoMode::Platform {
+        return None;
+    }
+    let mut hotplug = CameraHotplug::new()?;
+    Some(tokio::spawn(async move {
+        while !updates.is_closed() {
+            tokio::time::sleep(CAMERA_WATCH_PERIOD).await;
+            if !hotplug.poll() {
+                continue;
+            }
+            timeline.record("camera list", "a camera was plugged in or out");
+            // Each listing finishes before the next starts, so an older list
+            // never replaces a newer one. Another change restarts the waits.
+            let mut step = 0;
+            while let Some(wait) = CAMERA_SETTLE.get(step) {
+                tokio::time::sleep(*wait).await;
+                step = if hotplug.poll() { 0 } else { step + 1 };
+                send_cameras(&updates, mode, &timeline).await;
+            }
+        }
+    }))
+}
 
-pub(super) const SHARE_THUMBNAIL_HEIGHT: u32 = 180;
+/// Previews are taken at the same time by this many threads.
+const SHARE_THUMBNAIL_THREADS: usize = 4;
+
+pub(super) const SHARE_THUMBNAIL_WIDTH: u32 = 640;
+
+pub(super) const SHARE_THUMBNAIL_HEIGHT: u32 = 360;
 
 pub(super) fn announce_share(control: &CallControl, source: &ShareSource) {
     control.send(CallUpdate::LocalShare(Some(source.clone())));
@@ -482,11 +593,16 @@ pub(super) fn clear_share(control: &CallControl) {
     control.send(CallUpdate::LocalShare(None));
 }
 
+/// Counts the refreshes. A newer one, which also comes when the menu closes, ends the previews of
+/// the one before: on Windows 10 every preview draws a border around its window (#361).
+static SHARE_REFRESH: AtomicU64 = AtomicU64::new(0);
+
 pub(super) fn refresh_share_sources(
     updates: mpsc::UnboundedSender<CallUpdate>,
     mode: VideoMode,
     with_thumbnails: bool,
 ) {
+    let refresh = SHARE_REFRESH.fetch_add(1, Ordering::SeqCst) + 1;
     tokio::spawn(async move {
         let picker = current_share_picker();
         let sources = match mode {
@@ -513,47 +629,50 @@ pub(super) fn refresh_share_sources(
         if picker == SharePicker::Portal || !with_thumbnails {
             return;
         }
-        let wanted: Vec<ShareSource> = sources
-            .iter()
-            .filter(|source| source.kind == ShareKind::Screen)
-            .chain(
-                sources
-                    .iter()
-                    .filter(|source| source.kind == ShareKind::Window)
-                    .take(SHARE_THUMBNAIL_WINDOWS),
-            )
-            .cloned()
-            .collect();
-        for source in wanted {
-            let picture = match mode {
-                VideoMode::Platform => {
-                    let wanted = source.clone();
-                    tokio::task::spawn_blocking(move || {
-                        share_thumbnail(&wanted, SHARE_THUMBNAIL_WIDTH, SHARE_THUMBNAIL_HEIGHT)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                }
-                VideoMode::Pattern => Some(VideoPicture::solid(
+        if mode == VideoMode::Pattern {
+            for source in sources {
+                let picture = Arc::new(VideoPicture::solid(
                     SHARE_THUMBNAIL_WIDTH,
                     SHARE_THUMBNAIL_HEIGHT,
                     120,
                     80,
                     40,
-                )),
-                VideoMode::Off => None,
-            };
-            if let Some(picture) = picture
-                && updates
-                    .send(CallUpdate::ShareThumbnail {
-                        source,
-                        picture: Arc::new(picture),
-                    })
-                    .is_err()
-            {
-                return;
+                ));
+                let _ = updates.send(CallUpdate::ShareThumbnail { source, picture });
             }
+            return;
+        }
+        let windows: Vec<u64> = sources
+            .iter()
+            .filter(|source| source.kind == ShareKind::Window)
+            .map(|source| source.id)
+            .collect();
+        let app_updates = updates.clone();
+        tokio::task::spawn_blocking(move || {
+            let apps = crate::share_app::share_apps(&windows);
+            let _ = app_updates.send(CallUpdate::ShareApps(apps));
+        });
+        // Screens come first in the list, then the windows from front to back.
+        let waiting = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            sources,
+        )));
+        for _ in 0..SHARE_THUMBNAIL_THREADS {
+            let (waiting, updates) = (waiting.clone(), updates.clone());
+            tokio::task::spawn_blocking(move || {
+                let next = || {
+                    let current = SHARE_REFRESH.load(Ordering::SeqCst) == refresh;
+                    current.then(|| waiting.lock().ok()?.pop_front()).flatten()
+                };
+                share_thumbnails(
+                    next,
+                    SHARE_THUMBNAIL_WIDTH,
+                    SHARE_THUMBNAIL_HEIGHT,
+                    |source, picture| {
+                        let picture = Arc::new(picture);
+                        let _ = updates.send(CallUpdate::ShareThumbnail { source, picture });
+                    },
+                );
+            });
         }
     });
 }
@@ -562,29 +681,31 @@ pub(super) fn tell_media_descriptions(
     remote: &RemoteCall,
     links: &BTreeMap<String, String>,
     description: MediaDescription,
-    request_id: &mut u32,
+    requests: &mut DescriptionRequests,
     timeline: &Timeline,
-) {
+) -> Option<u32> {
+    send_media_descriptions(remote, links, description, 0, requests, timeline)
+}
+
+pub(super) fn send_media_descriptions(
+    remote: &RemoteCall,
+    links: &BTreeMap<String, String>,
+    description: MediaDescription,
+    resends: u8,
+    requests: &mut DescriptionRequests,
+    timeline: &Timeline,
+) -> Option<u32> {
     let Some(url) = links.get("updateMediaDescriptions").cloned() else {
         timeline.record("updateMediaDescriptions skipped", "no link from the mixer");
-        return;
+        return None;
     };
-    *request_id += 1;
-    let request_id = *request_id;
-    let signaling = remote.signaling.clone();
-    let timeline = timeline.clone();
-    tokio::spawn(async move {
-        let sent = format!(
-            "{} {} request {request_id}",
-            description.mid, description.direction
-        );
-        if let Err(error) = signaling
-            .update_media_descriptions(&url, &[description], request_id)
-            .await
-        {
-            timeline.record("updateMediaDescriptions failed", format!("{sent}: {error}"));
-        }
-    });
+    Some(requests.enqueue(
+        remote.signaling.clone(),
+        url,
+        description,
+        resends,
+        timeline.clone(),
+    ))
 }
 
 pub(super) fn attach_share_line(
@@ -684,16 +805,21 @@ pub(super) fn start_camera_line(
 
 pub(super) fn defer_to_new_peer(
     change: Change,
+    meeting_hold: Option<&mut super::setup::MeetingHold>,
     deferred: &mut Vec<Change>,
     local_video: &mut LocalVideo,
     control: &CallControl,
 ) {
+    if meeting_hold.is_some_and(|hold| hold.superseded(&change)) {
+        return;
+    }
     match change {
         Change::Camera(true) => {
-            control.send(CallUpdate::Camera(true));
+            // A hold may have stopped the camera since the offer.
+            control.send(CallUpdate::Camera(local_video.camera_on()));
             deferred.push(change);
         }
-        Change::Share(true) => deferred.push(change),
+        Change::Share(_) => deferred.push(change),
         change => undo_change(change, local_video, control),
     }
 }
@@ -709,11 +835,20 @@ pub(super) fn settle_failed_escalation(
 ) {
     if server {
         negotiator.server_escalation_failed();
-        for change in deferred.drain(..) {
-            undo_change(change, local_video, control);
-        }
-    } else if layout == Layout::OneToOne {
+        undo_deferred_changes(deferred, local_video, control);
+    } else if layout == Layout::OneToOne && negotiator.path() != MediaPath::Direct {
         drop_local_media(local_video, control);
+    }
+}
+
+pub(super) fn undo_deferred_changes(
+    deferred: &mut Vec<Change>,
+    local_video: &mut LocalVideo,
+    control: &CallControl,
+) {
+    // The direct peer still needs the explicit share stop after a failed upgrade.
+    for change in deferred.extract_if(.., |change| *change != Change::Share(false)) {
+        undo_change(change, local_video, control);
     }
 }
 
@@ -740,12 +875,12 @@ pub(super) fn drop_camera_preview(local_video: &mut LocalVideo, control: &CallCo
 /// the capture. The call loop waits that long at most.
 pub(super) const CAMERA_PICK_LIST_LIMIT: Duration = Duration::from_secs(1);
 
-/// The camera list from `list`, run off the call loop's thread. `None` if
+/// The camera inventory from `list`, run off the call loop's thread. `None` if
 /// it takes longer than `limit`, as with a driver that hangs, or fails.
-pub(super) async fn cameras_within(
-    list: impl FnOnce() -> Vec<CameraDevice> + Send + 'static,
+async fn camera_inventory_within(
+    list: impl FnOnce() -> crate::camera::CameraInventory + Send + 'static,
     limit: Duration,
-) -> Option<Vec<CameraDevice>> {
+) -> Option<crate::camera::CameraInventory> {
     timeout(limit, tokio::task::spawn_blocking(list))
         .await
         .ok()?
@@ -753,23 +888,39 @@ pub(super) async fn cameras_within(
 }
 
 /// Whether a pick of `choice` keeps the running camera. Without a camera
-/// list in time it does not: the capture restarts, which lists the cameras
+/// inventory in time it does not: the capture restarts, which lists the cameras
 /// on its own thread.
+pub(super) async fn camera_kept_for_inventory(
+    local_video: &LocalVideo,
+    choice: &DeviceChoice,
+    list: impl FnOnce() -> crate::camera::CameraInventory + Send + 'static,
+    limit: Duration,
+) -> bool {
+    let inventory = if local_video.camera_list_needed_for(choice) {
+        match camera_inventory_within(list, limit).await {
+            Some(inventory) => inventory,
+            None => return false,
+        }
+    } else {
+        crate::camera::CameraInventory::from_cameras(Vec::new())
+    };
+    local_video.keeps_camera_for_inventory(choice, inventory)
+}
+
+#[cfg(test)]
 pub(super) async fn camera_kept_for(
     local_video: &LocalVideo,
     choice: &DeviceChoice,
     list: impl FnOnce() -> Vec<CameraDevice> + Send + 'static,
     limit: Duration,
 ) -> bool {
-    let cameras = if local_video.camera_list_needed_for(choice) {
-        match cameras_within(list, limit).await {
-            Some(cameras) => cameras,
-            None => return false,
-        }
-    } else {
-        Vec::new()
-    };
-    local_video.keeps_camera_for(choice, cameras)
+    camera_kept_for_inventory(
+        local_video,
+        choice,
+        move || crate::camera::CameraInventory::from_cameras(list()),
+        limit,
+    )
+    .await
 }
 
 /// Switch a running camera or preview to `choice`. If that fails at once,
@@ -779,7 +930,14 @@ pub(super) async fn select_camera(
     choice: &DeviceChoice,
     control: &CallControl,
 ) {
-    if camera_kept_for(local_video, choice, list_cameras, CAMERA_PICK_LIST_LIMIT).await {
+    if camera_kept_for_inventory(
+        local_video,
+        choice,
+        crate::camera::list_camera_inventory,
+        CAMERA_PICK_LIST_LIMIT,
+    )
+    .await
+    {
         return;
     }
     let was_sending = local_video.camera_on();
@@ -829,6 +987,7 @@ pub(super) fn camera_switch_failed(
 pub(super) fn stop_unanswered_share(local_video: &mut LocalVideo) {
     local_video.stop_share();
     local_video.forget_stopped_share_line();
+    local_video.align_non_sending_share_line();
 }
 
 pub(super) fn stop_removed_share(video: &mut LocalVideo) -> Option<String> {
@@ -837,6 +996,32 @@ pub(super) fn stop_removed_share(video: &mut LocalVideo) -> Option<String> {
         return Some(SHARE_REFUSED_NOTICE.into());
     }
     None
+}
+
+/// Stops a direct 1:1 local share when a remote re-offer stops the share line
+/// (`port 0`) or flips an active sending share line to `recvonly`/`inactive`.
+pub(super) fn stop_direct_share_after_offer(
+    video: &mut LocalVideo,
+    was_sending: bool,
+    remote_took_over: bool,
+    remote_held: bool,
+) -> Option<ShareEnd> {
+    if !video.share_live() {
+        return None;
+    }
+    let line_gone = !video.has_share_line();
+    if !line_gone && (!was_sending || video.share_sending()) {
+        return None;
+    }
+    stop_unanswered_share(video);
+    // A hold also turns our line around, so it is not a takeover.
+    Some(if remote_held {
+        ShareEnd::Held
+    } else if was_sending && remote_took_over {
+        ShareEnd::Takeover(ShareStolenReason::RemotePresenter)
+    } else {
+        ShareEnd::Refusal(SHARE_REFUSED_NOTICE.into())
+    })
 }
 
 pub(super) fn finish_share_answer(
@@ -848,7 +1033,9 @@ pub(super) fn finish_share_answer(
     if !from_mixer && let Some(notice) = stop_removed_share(video) {
         return Some(notice);
     }
-    let notice = if *change == Change::Share(true) && !from_mixer && !video.share_sending() {
+    // Resume offers a kept share again, and the answer can refuse it as well.
+    let offered = *change == Change::Share(true) || *change == Change::Resume && video.share_live();
+    let notice = if offered && !from_mixer && !video.share_sending() {
         SHARE_REFUSED_NOTICE.into()
     } else if let Err(error) = video.apply_pending_share_parameters() {
         timeline.record("share parameters failed", error.to_string());
@@ -874,10 +1061,7 @@ pub(super) fn undo_change(change: Change, local_video: &mut LocalVideo, control:
         Change::Share(true) => {
             stop_unanswered_share(local_video);
             clear_share(control);
-            control.send(CallUpdate::Notice(notice_with_detail(
-                SHARING_START_NOTICE,
-                "",
-            )));
+            control.send(CallUpdate::Notice(SHARE_REFUSED_NOTICE.into()));
         }
         Change::Share(false) | Change::IceRestart => {}
         Change::Hold { .. } | Change::Resume => {

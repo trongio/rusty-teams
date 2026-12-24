@@ -528,7 +528,7 @@ impl PersonalClient {
     }
 
     /// Answers `{status, retryAfter, body}`; status 0 when the request got no usable answer.
-    /// `extra` is time on top of the usual timeout, for a large upload.
+    /// `extra` is time on top of the usual timeout, for a large file.
     pub async fn fetch(&self, args: &Value, extra: Duration) -> Value {
         self.try_fetch(args, extra)
             .await
@@ -561,12 +561,12 @@ impl PersonalClient {
         crate::request_count::note(url);
         if mode == "graph" {
             let token = self.access_token(GRAPH_SCOPE, None).await?;
-            let answer = self.send(args, url, mode, &token, None).await;
+            let answer = self.send(args, url, mode, &token, None, extra).await;
             if status_of(&answer) != 401 {
                 return Ok(answer);
             }
             let token = self.access_token(GRAPH_SCOPE, Some(&token)).await?;
-            return Ok(self.send(args, url, mode, &token, None).await);
+            return Ok(self.send(args, url, mode, &token, None, extra).await);
         }
         let middle_tier = mode.is_empty() && url.contains("/api/mt/");
         let (token, _) = self.skype(None).await?;
@@ -577,7 +577,9 @@ impl PersonalClient {
             true => Some(self.access_token(MIDDLE_TIER_SCOPE, None).await?),
             false => None,
         };
-        let answer = self.send(args, url, mode, &token, bearer.as_deref()).await;
+        let answer = self
+            .send(args, url, mode, &token, bearer.as_deref(), extra)
+            .await;
         if status_of(&answer) != 401 {
             return Ok(answer);
         }
@@ -589,7 +591,9 @@ impl PersonalClient {
             Some(used) => Some(self.access_token(MIDDLE_TIER_SCOPE, Some(&used)).await?),
             None => None,
         };
-        Ok(self.send(args, url, mode, &token, bearer.as_deref()).await)
+        Ok(self
+            .send(args, url, mode, &token, bearer.as_deref(), extra)
+            .await)
     }
 
     async fn send(
@@ -599,6 +603,7 @@ impl PersonalClient {
         mode: &str,
         token: &str,
         bearer: Option<&str>,
+        extra: Duration,
     ) -> Value {
         let method = args.get("method").and_then(Value::as_str).unwrap_or("GET");
         let Ok(method) = reqwest::Method::from_bytes(method.as_bytes()) else {
@@ -641,7 +646,10 @@ impl PersonalClient {
         if !bodyless {
             set("Content-Type", "application/json", false);
         }
-        let mut request = self.http.request(method, url);
+        let mut request = self
+            .http
+            .request(method, url)
+            .timeout(REQUEST_TIMEOUT + extra);
         for (name, value) in &headers {
             request = request.header(name, value);
         }
@@ -935,7 +943,9 @@ mod tests {
             serve_once("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}").await;
         let url = format!("{address}api/chatsvc/consumer/v1/x");
         let args = json!({"method": "POST", "headers": {}, "body": {"content": "hi"}});
-        let answer = client().send(&args, &url, "", "skype", None).await;
+        let answer = client()
+            .send(&args, &url, "", "skype", None, Duration::ZERO)
+            .await;
         assert_eq!(answer["status"], 200);
         assert_eq!(answer["body"], json!({"ok": true}));
         let request = seen.await.unwrap();
@@ -957,7 +967,9 @@ mod tests {
         )
         .await;
         let args = json!({"method": "POST", "headers": {}});
-        let answer = client().send(&args, &address, "", "skype", None).await;
+        let answer = client()
+            .send(&args, &address, "", "skype", None, Duration::ZERO)
+            .await;
         assert_eq!(answer["status"], 0);
         assert_eq!(answer["body"], "redirect_not_followed");
     }

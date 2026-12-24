@@ -18,7 +18,7 @@ fn typed(draft: &mut Draft, text: &str) {
 fn object_marks_stay_in_the_html_and_leave_the_plain_text() {
     let draft = Draft::plain("a \u{FFFC} b");
     assert_eq!(draft.plain_text(), "a b");
-    assert_eq!(draft.to_html(), "a \u{FFFC} b");
+    assert_eq!(draft.to_html(), "<p>a \u{FFFC} b</p>");
     assert!(Draft::plain("\u{FFFC}").is_blank());
 }
 
@@ -61,7 +61,7 @@ fn custom_emoji_edits_recover_the_hosted_ams_object_but_never_guess_an_id() {
     );
     assert_eq!(
         edit(&format!("{graph}/aWQ9/$value")).to_html(),
-        "hi :crying_cat:"
+        "<p>hi :crying_cat:</p>"
     );
     let id = STANDARD.encode("0-weu-d3-demo");
     let by_id = Draft::from_spans(&html_to_spans(&format!(
@@ -70,7 +70,7 @@ fn custom_emoji_edits_recover_the_hosted_ams_object_but_never_guess_an_id() {
     assert!(by_id.to_html().contains(r#"itemid="cat;0-weu-d3-demo""#));
     assert_eq!(
         edit("https://example.com/v1/objects/unrelated/views/imgo").to_html(),
-        "hi :crying_cat:"
+        "<p>hi :crying_cat:</p>"
     );
     let explicit = Draft::from_spans(&html_to_spans(
         r#"<img itemtype="http://schema.skype.com/CustomEmoji" itemid="cat;demo-cat" alt="different" src="https://example.com/image">"#,
@@ -83,7 +83,7 @@ fn custom_emoji_in_inline_code_are_escaped_shortcodes() {
     let mut draft = Draft::plain("type ");
     let end = draft.replace_with_custom_emoji(5..5, "a&b;demo-code");
     draft.toggle(0..end, MarkKind::Code);
-    assert_eq!(draft.to_html(), "<code>type :a&amp;b:</code>");
+    assert_eq!(draft.to_html(), "<p><code>type :a&amp;b:</code></p>");
     assert_eq!(draft.plain_text(), "type :a&b:");
 }
 
@@ -96,7 +96,7 @@ fn markdown_custom_emoji_keep_reading_order_across_blocks_and_table_cells() {
     }
     let draft = draft.into_markdown();
     let html = draft.to_html();
-    assert!(html.starts_with("<b>hi <span"));
+    assert!(html.starts_with("<p><b>hi <span"));
     assert!(html.find("wave;demo-wave").unwrap() < html.find("cat;demo-cat").unwrap());
     assert!(html.contains("<code>:bird:</code>"));
     assert_eq!(draft.plain_text(), "hi :wave:\nicon\n:cat:\n:bird:");
@@ -165,6 +165,19 @@ fn typed_link_keeps_the_label_and_carries_the_url() {
         draft.marks(),
         [mark(4..8, MarkKind::Link("https://example.com".into()))]
     );
+}
+
+#[test]
+fn typed_and_pasted_markdown_links_keep_balanced_parentheses() {
+    let url = "https://example.com/a_(b(c))/Ticket/912";
+    let markdown = format!("see [docs]({url}).");
+    for draft in [typed_draft(&markdown), Draft::from_markdown(&markdown)] {
+        assert_eq!(draft.text(), "see docs.");
+        assert_eq!(draft.marks(), [mark(4..8, MarkKind::Link(url.into()))]);
+    }
+
+    let incomplete = "[docs](https://example.com/a_(b)/next";
+    assert_eq!(typed_draft(incomplete).text(), incomplete);
 }
 
 fn typed_autolinked(draft: &mut Draft, text: &str) {
@@ -612,7 +625,10 @@ fn html_nests_overlapping_marks_and_escapes() {
     let mut draft = Draft::plain("a<b & c");
     draft.toggle(0..4, MarkKind::Bold);
     draft.toggle(2..7, MarkKind::Italic);
-    assert_eq!(draft.to_html(), "<b>a&lt;<i>b </i></b><i>&amp; c</i>");
+    assert_eq!(
+        draft.to_html(),
+        "<p><b>a&lt;<i>b </i></b><i>&amp; c</i></p>"
+    );
 }
 
 fn long_url(length: usize) -> String {
@@ -627,7 +643,7 @@ fn html_shortens_a_long_link_that_shows_its_own_url() {
     assert_eq!(
         draft.to_html(),
         format!(
-            "see <a href=\"{url}\" title=\"{url}\">{}…</a> now",
+            "<p>see <a href=\"{url}\" title=\"{url}\">{}…</a> now</p>",
             &url[..99]
         )
     );
@@ -636,7 +652,7 @@ fn html_shortens_a_long_link_that_shows_its_own_url() {
     assert_eq!(
         draft.to_html(),
         format!(
-            "<a href=\"https://{www}\" title=\"https://{www}\">{}…</a>",
+            "<p><a href=\"https://{www}\" title=\"https://{www}\">{}…</a></p>",
             &www[..99]
         )
     );
@@ -647,13 +663,13 @@ fn html_keeps_short_links_and_labels_whole() {
     let exact = long_url(100);
     assert_eq!(
         Draft::from_markdown(&exact).to_html(),
-        format!("<a href=\"{exact}\">{exact}</a>")
+        format!("<p><a href=\"{exact}\">{exact}</a></p>")
     );
     let label = "l".repeat(120);
     let url = long_url(140);
     assert_eq!(
         Draft::from_markdown(&format!("[{label}]({url})")).to_html(),
-        format!("<a href=\"{url}\">{label}</a>")
+        format!("<p><a href=\"{url}\">{label}</a></p>")
     );
 }
 
@@ -667,7 +683,7 @@ fn html_shortening_moves_the_marks_after_the_link() {
     assert_eq!(
         draft.to_html(),
         format!(
-            "<a href=\"{url}\" title=\"{url}\">{}<b>{}…</b></a><b> tail</b>",
+            "<p><a href=\"{url}\" title=\"{url}\">{}<b>{}…</b></a><b> tail</b></p>",
             &url[..90],
             &url[90..99]
         )
@@ -683,11 +699,7 @@ fn html_covers_every_format() {
     underlined.toggle(0..1, MarkKind::Underline);
     assert_eq!(
         underlined.to_html(),
-        "<b><u>b</u></b> <i>i</i> <s>s</s> <code>c</code> <a href=\"https://x.test/?a=1&amp;b=2\">l</a>\
-         <blockquote>q1<br>q2</blockquote>\
-         <ul><li>a<ul><li>b</li></ul></li></ul>\
-         <ol><li>x</li><li>y</li></ol>\
-         <pre class=\"language-python skipProofing\" spellcheck=\"false\"><code>print(1)</code></pre>"
+        "<p><b><u>b</u></b> <i>i</i> <s>s</s> <code>c</code> <a href=\"https://x.test/?a=1&amp;b=2\">l</a></p><blockquote><p>q1</p><p>q2</p></blockquote><ul><li>a<ul><li>b</li></ul></li></ul><ol><li>x</li><li>y</li></ol><pre class=\"language-python skipProofing\" spellcheck=\"false\"><code>print(1)</code></pre>"
     );
 }
 
@@ -700,8 +712,7 @@ fn script_and_size_marks_export_teams_html() {
     draft.set_size(11..15, Some(SizeStep::Small));
     assert_eq!(
         draft.to_html(),
-        "x<sup>2</sup> H<sub>2</sub>O <span style=\"font-size:x-large;\">big</span> \
-         <span style=\"font-size:xx-small;\">tiny</span>"
+        "<p>x<sup>2</sup> H<sub>2</sub>O <span style=\"font-size:x-large;\">big</span> <span style=\"font-size:xx-small;\">tiny</span></p>"
     );
 }
 
@@ -791,6 +802,27 @@ fn mentions_from_html_come_back_as_at_text() {
     let draft = Draft::from_spans(&html_to_spans("hi <at id=\"0\">Ada</at> <b>now</b>"));
     assert_eq!(draft.text(), "hi @Ada now");
     assert_eq!(draft.marks(), [mark(8..11, MarkKind::Bold)]);
+}
+
+#[test]
+fn a_bot_mention_keeps_its_place_after_a_literal_with_the_same_name() {
+    let spans = html_to_spans("<p>@Wiki literal <at id=\"0\">Wiki</at> real</p>");
+    let bot = crate::MentionInfo {
+        user_id: None,
+        name: "Wiki".into(),
+        id: Some(0),
+        target_id: Some("bot-1".into()),
+        group: false,
+        group_kind: None,
+    };
+    let (draft, mentions) = Draft::from_spans_with_mentions(&spans, &[bot]);
+    assert_eq!(draft.text(), "@Wiki literal @Wiki real");
+    assert_eq!(mentions.len(), 1);
+    assert!(matches!(
+        &mentions[0].target,
+        graph::MentionTarget::Bot { bot_id, app_id: None } if bot_id == "bot-1"
+    ));
+    assert_eq!(mentions[0].draft_range(&draft, 0), Some(14..19));
 }
 
 #[test]
@@ -1072,7 +1104,7 @@ fn pasted_marks_outside_their_line_or_inside_a_character_are_fitted_to_the_text(
     let mut draft = Draft::plain("x");
     draft.paste_lines(1..1, &lines);
     assert_eq!(draft.text(), "xéé\nab");
-    assert_eq!(draft.to_html(), "x<b>éé</b><br>a<b>b</b>");
+    assert_eq!(draft.to_html(), "<p>x<b>éé</b></p><p>a<b>b</b></p>");
     assert_eq!(Draft::from_lines(&lines).plain_text(), "éé\nab");
 }
 
@@ -1295,4 +1327,635 @@ fn oversized_table_cells_with_emoji_and_many_newlines_paste_quickly_and_without_
         )),
         "{shown:?}"
     );
+}
+
+fn pasted_html(html: &str) -> String {
+    Draft::from_pasted_html(html)
+        .unwrap_or_else(|| panic!("no rich paste for {html}"))
+        .draft()
+        .to_html()
+}
+
+/// A work item link copied from a tracker page: the title's span carries the page's colours.
+/// Teams drops them; the cases match what its compose box kept for the same paste.
+#[test]
+fn a_pasted_page_background_is_not_a_highlight() {
+    let link = "<a href=\"https://dev.azure.com/contoso/Demo/_workitems/edit/123\">\
+                User Story 123</a>";
+    for style in [
+        "background-color: rgb(248, 248, 248)",
+        "background: #ffffff",
+        "color: #e6e6e6; background-color: #1f1f1f",
+        "color: #93a1a1; background-color: #002b36",
+        "color: white; background: rgba(0, 0, 0, 0)",
+        "color: white; background: transparent",
+        "background-color: rgba(255, 255, 0, 0)",
+        "color: #808080",
+        "background: gray; mso-highlight: gray",
+    ] {
+        assert_eq!(
+            pasted_html(&format!(
+                "{link}<span style=\"{style}\">: Example title</span>"
+            )),
+            format!("<p>{link}: Example title</p>"),
+            "{style}"
+        );
+    }
+}
+
+/// An inner colour that Teams keeps wins over the outer one; one it drops leaves the outer.
+#[test]
+fn a_pasted_inner_colour_wins_over_the_outer_one() {
+    let link = "<a href=\"https://example.com\">link</a> ";
+    assert_eq!(
+        pasted_html(&format!(
+            "{link}<span style=\"color:#FDC030\">a<span style=\"color:#ff0000\">b</span>\
+             <span style=\"color:#000000\">c</span></span>"
+        )),
+        "<p><a href=\"https://example.com\">link</a> <span style=\"color:#FDC030;\">a</span>\
+         <span style=\"color:#CD5937;\">b</span><span style=\"color:#FDC030;\">c</span></p>"
+    );
+}
+
+#[test]
+fn pasted_table_cells_snap_their_colours_too() {
+    let html = pasted_html(
+        "<table><tr><td><span style=\"background-color:#f8f8f8\">a</span></td>\
+         <td><span style=\"background-color:#ffff00\">b</span></td></tr></table>",
+    );
+    assert!(!html.contains("#F8F8F8"), "{html}");
+    assert!(!html.contains("#FFFF00"), "{html}");
+    assert!(
+        html.contains("<span style=\"background-color:#E5F18F;\">b</span>"),
+        "{html}"
+    );
+}
+
+/// Parses `text` and pastes it below a line, as the composer does. Each shape took from
+/// several seconds to over a minute in a debug build before parsing and pasting were made
+/// linear; they now take milliseconds.
+fn pasted_markdown_in_linear_time(text: &str) -> Draft {
+    let started = std::time::Instant::now();
+    let draft = Draft::from_markdown(text);
+    let mut pasted = Draft::plain("above\n");
+    pasted.take_edits();
+    pasted.paste_lines(6..6, &draft.slice(0..usize::MAX));
+    let elapsed = started.elapsed();
+    let shown: String = text.chars().take(20).collect();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "{elapsed:?} for {shown:?}"
+    );
+    // The markers of the pasted lines are part of the one edit that inserts them.
+    let edits = pasted.take_edits();
+    assert!(
+        edits.len() == 1 && edits[0].0 == (6..6) && edits[0].1 == draft.text(),
+        "{shown:?}"
+    );
+    assert!(pasted.text()[6..] == *draft.text(), "{shown:?}");
+    draft
+}
+
+#[test]
+fn long_runs_of_markdown_punctuation_paste_in_linear_time_and_stay_text() {
+    for text in [
+        "[a](".repeat(16_000),
+        ">".repeat(64_000),
+        "*".repeat(64_000),
+        "`".repeat(64_000),
+        "\\".repeat(64_000),
+        "~".repeat(64_000),
+        "[".repeat(64_000),
+        "](".repeat(32_000),
+        "_a ".repeat(64_000),
+        "#".repeat(64_000),
+        "(www.a:".repeat(10_000) + "b",
+        "(www.a\u{FFF7}".repeat(8_000),
+        format!("{}](note:{})", "[".repeat(32_000), "x".repeat(32_000)),
+    ] {
+        let draft = pasted_markdown_in_linear_time(&text);
+        let shown: String = text.chars().take(20).collect();
+        assert!(draft.text() == text, "{shown:?}");
+        assert_eq!(draft.lines(), [LineKind::Text]);
+        assert!(draft.marks().is_empty(), "{shown:?}");
+    }
+}
+
+#[test]
+fn a_link_or_url_after_a_long_run_keeps_its_format() {
+    // The label runs from the first `[` to the `]`, as it always did.
+    let openers = "[".repeat(256_000);
+    let draft = pasted_markdown_in_linear_time(&format!("{openers}a](https://x.y) _b_"));
+    assert!(draft.text() == format!("{}a b", &openers[1..]));
+    let end = openers.len();
+    assert_eq!(
+        draft.marks(),
+        [
+            mark(0..end, MarkKind::Link("https://x.y".into())),
+            mark(end + 1..end + 2, MarkKind::Italic),
+        ]
+    );
+    let closers = ")".repeat(64_000);
+    let draft = pasted_markdown_in_linear_time(&format!("(https://x.y/a(b){closers}"));
+    assert_eq!(
+        draft.marks(),
+        [mark(1..17, MarkKind::Link("https://x.y/a(b)".into()))]
+    );
+    // After a run of refused URLs: a URL scheme, a port, and a colon at the end of the word.
+    let refused = "(www.a:".repeat(10_000) + "b";
+    for (url, link) in [
+        ("www.b:c", None),
+        ("www.b:80", Some("https://www.b:80")),
+        ("www.b:.", Some("https://www.b")),
+    ] {
+        let draft = pasted_markdown_in_linear_time(&format!("{refused} {url}"));
+        let start = refused.len() + 1;
+        let expected: Vec<Mark> = link
+            .map(|link| mark(start..start + link.len() - 8, MarkKind::Link(link.into())))
+            .into_iter()
+            .collect();
+        assert_eq!(draft.marks(), expected, "{url}");
+    }
+}
+
+#[test]
+fn pasted_colours_snap_to_the_teams_palettes() {
+    let link = "<a href=\"https://example.com\">link</a> ";
+    for (style, sent) in [
+        ("background-color:#FDD472", "background-color:#FDD472;"),
+        ("background-color:#ffff00", "background-color:#E5F18F;"),
+        (
+            "background:silver;mso-highlight:silver",
+            "background-color:#C7D4E8;",
+        ),
+        ("color:#ff0000", "color:#CD5937;"),
+        ("color:#B6424C", "color:#B6424C;"),
+    ] {
+        assert_eq!(
+            pasted_html(&format!("{link}<span style=\"{style}\">x</span>")),
+            format!(
+                "<p><a href=\"https://example.com\">link</a> <span style=\"{sent}\">x</span></p>"
+            ),
+            "{style}"
+        );
+    }
+    assert_eq!(
+        pasted_html(&format!(
+            "{link}<span style=\"background-color:#ffff00\">a \
+             <span style=\"background-color:#ffffff\">b</span></span>"
+        )),
+        "<p><a href=\"https://example.com\">link</a> \
+         <span style=\"background-color:#E5F18F;\">a b</span></p>"
+    );
+    // Neighbours that snap to one colour become one span; a bare `<mark>` is plain text.
+    assert_eq!(
+        pasted_html(&format!(
+            "{link}<span style=\"background:#ffff00\">a</span>\
+             <span style=\"background:#fefe00\">b</span><mark>c</mark>"
+        )),
+        "<p><a href=\"https://example.com\">link</a> \
+         <span style=\"background-color:#E5F18F;\">ab</span>c</p>"
+    );
+}
+
+#[test]
+fn many_list_quote_and_code_lines_paste_in_linear_time() {
+    let count = 24_000;
+    let numbered: String = (1..=count).map(|number| format!("{number}. a\n")).collect();
+    let draft = pasted_markdown_in_linear_time(numbered.trim_end());
+    assert_eq!(draft.lines(), vec![LineKind::Numbered(0); count]);
+    assert!(draft.text().ends_with(&format!("\n{count}. a")));
+    let draft = pasted_markdown_in_linear_time("- **a**\n".repeat(count).trim_end());
+    assert_eq!(draft.lines(), vec![LineKind::Bullet(0); count]);
+    assert_eq!(draft.marks().len(), count);
+    assert!(
+        draft
+            .text()
+            .starts_with(&format!("{}a\n", bullet_marker(0)))
+    );
+    let draft = pasted_markdown_in_linear_time("> a\n".repeat(count).trim_end());
+    assert_eq!(draft.lines(), vec![LineKind::Quote; count]);
+    let draft = pasted_markdown_in_linear_time(&format!("```\n{}```", "a\n".repeat(count)));
+    assert_eq!(draft.lines(), vec![LineKind::Code(None); count]);
+    assert!(
+        draft
+            .text()
+            .starts_with(&format!("{CODE_HEADER_MARK}a\na\n"))
+    );
+}
+
+/// A paste below the first item of a numbered list renumbers every item after it. One splice
+/// per item made this quadratic: 34 s for 20,000 items in a debug build.
+#[test]
+fn pasting_near_the_top_of_a_long_numbered_list_renumbers_it_in_linear_time() {
+    let count = 20_000;
+    let list: String = (1..=count)
+        .map(|number| format!("{number}. item\n"))
+        .collect();
+    let mut draft = Draft::from_markdown(list.trim_end());
+    draft.take_edits();
+    let before = draft.text().to_owned();
+    let at = draft.line_ranges()[0].end;
+    let pasted = Draft::from_markdown("1. new\n2. new").slice(0..usize::MAX);
+    let started = std::time::Instant::now();
+    let cursor = draft.paste_lines(at..at, &pasted);
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    let expected: String = std::iter::once("1. itemnew\n2. new\n".to_owned())
+        .chain((3..=count + 1).map(|number| format!("{number}. item\n")))
+        .collect();
+    assert!(draft.text() == expected.trim_end());
+    assert_eq!(cursor, "1. itemnew\n2. new".len());
+    // One undo edit for the paste, and one for each item below it.
+    let edits = draft.take_edits();
+    assert_eq!(edits.len(), count);
+    assert_eq!(edits[0], (7..7, "new\n2. new".to_owned()));
+    assert!(
+        reverse_edits(&edits, &before).iter().rev().fold(
+            draft.text().to_owned(),
+            |mut text, (range, original)| {
+                text.replace_range(range.clone(), original);
+                text
+            }
+        ) == before
+    );
+}
+
+/// A small seeded generator, so a failure repeats.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound.max(1) as u64) as usize
+    }
+}
+
+#[test]
+fn splicing_many_markers_at_once_matches_one_splice_each() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let pieces = ["a", "b", "1. ", "12. ", " ", "\n"];
+    let kinds = [
+        MarkKind::Bold,
+        MarkKind::Italic,
+        MarkKind::Link("https://x.y".into()),
+    ];
+    for _ in 0..20_000 {
+        let text: String = (0..random.below(30))
+            .map(|_| pieces[random.below(pieces.len())])
+            .collect();
+        let mut draft = Draft::plain(&text);
+        let length = draft.text.len();
+        draft.marks = (0..random.below(5))
+            .map(|_| {
+                let start = random.below(length + 1);
+                mark(
+                    start..start + random.below(length + 1 - start),
+                    kinds[random.below(kinds.len())].clone(),
+                )
+            })
+            .collect();
+        draft.normalize_marks();
+        // Earlier edits in the journal, which the new ones can touch.
+        for _ in 0..random.below(3) {
+            let length = draft.text.len();
+            let start = random.below(length + 1);
+            let end = start + random.below((length - start).min(3) + 1);
+            draft.splice(start..end, pieces[random.below(pieces.len())], &[]);
+        }
+        let text = draft.text.clone();
+        // Ranges in order with text between them, each inside a line.
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut at = 0;
+        while at <= text.len() && edits.len() < 6 {
+            let start = at + random.below(4);
+            if start > text.len() {
+                break;
+            }
+            let rest = text[start..].find('\n').unwrap_or(text.len() - start);
+            let end = start + random.below(rest.min(4) + 1);
+            let replacement = ["", "1. ", "10. ", "x", &text[start..end]][random.below(5)];
+            edits.push((start..end, replacement.to_owned()));
+            at = end + 1 + random.below(3);
+        }
+        let cursor = random.below(text.len() + 1);
+        let mut batched = draft.clone();
+        let batched_cursor = batched.splice_each(&edits, cursor);
+        let mut one_by_one = draft.clone();
+        let mut one_by_one_cursor = cursor;
+        let mut delta = 0isize;
+        for (range, replacement) in &edits {
+            let shifted =
+                (range.start as isize + delta) as usize..(range.end as isize + delta) as usize;
+            one_by_one_cursor = one_by_one.replace_marker(shifted, replacement, one_by_one_cursor);
+            delta += replacement.len() as isize - range.len() as isize;
+        }
+        let case = format!("{text:?} {:?} {edits:?} {cursor}", draft.marks);
+        assert_eq!(batched.text, one_by_one.text, "{case}");
+        assert_eq!(batched.marks, one_by_one.marks, "{case}");
+        assert_eq!(batched_cursor, one_by_one_cursor, "{case}");
+        assert_eq!(batched.take_edits(), one_by_one.take_edits(), "{case}");
+    }
+}
+
+#[test]
+fn enter_near_the_top_of_a_list_renumbers_the_rest_with_their_formats_and_one_undo_step() {
+    let list: String = (1..=12)
+        .map(|number| format!("{number}. **item**\n"))
+        .collect();
+    let mut draft = Draft::from_markdown(list.trim_end());
+    draft.take_edits();
+    let before = draft.text().to_owned();
+    // Enter inside the first item: every item below goes up one, and 9 becomes 10, a marker
+    // one byte longer.
+    let cursor = draft.break_line(5, false).unwrap();
+    let expected: String = std::iter::once("1. it\n2. em\n".to_owned())
+        .chain((3..=13).map(|number| format!("{number}. item\n")))
+        .collect();
+    assert_eq!(draft.text(), expected.trim_end());
+    assert_eq!(cursor, "1. it\n2. ".len());
+    // Each item's text stays bold, and no marker is.
+    let bold: Vec<Mark> = draft
+        .line_ranges()
+        .iter()
+        .enumerate()
+        .map(|(index, line)| mark(draft.content_range(index).start..line.end, MarkKind::Bold))
+        .collect();
+    assert_eq!(draft.marks(), bold);
+    let edits = draft.take_edits();
+    assert_eq!(edits[0], (5..5, "\n2. ".to_owned()));
+    assert_eq!(edits[8], (64..67, "10. ".to_owned()));
+    assert_eq!(edits.len(), 12);
+    let undone = reverse_edits(&edits, &before).iter().rev().fold(
+        draft.text().to_owned(),
+        |mut text, (range, original)| {
+            text.replace_range(range.clone(), original);
+            text
+        },
+    );
+    assert_eq!(undone, before);
+}
+
+/// One splice per selected line made this quadratic: 65 s for 20,000 lines in a debug build.
+#[test]
+fn indenting_or_restyling_a_long_selected_list_takes_linear_time() {
+    let count = 20_000;
+    let list: String = (1..=count).map(|number| format!("{number}. a\n")).collect();
+    let mut draft = Draft::from_markdown(list.trim_end());
+    let started = std::time::Instant::now();
+    let all = 0..draft.text().len();
+    assert!(draft.indent(all, false));
+    let all = 0..draft.text().len();
+    draft.toggle_lines(all, LineKind::Bullet(0));
+    let all = 0..draft.text().len();
+    draft.toggle_lines(all, LineKind::Numbered(0));
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    assert_eq!(draft.lines(), vec![LineKind::Numbered(1); count]);
+    assert!(draft.text().starts_with("1. a\n2. a\n3. a\n"));
+    assert!(draft.text().ends_with(&format!("\n{count}. a")));
+}
+
+fn sent(html: &str) -> Draft {
+    Draft::from_spans(&crate::html_to_spans(html))
+}
+
+#[test]
+fn converting_a_sent_message_again_changes_nothing() {
+    for html in [
+        "<b>a <i>b</i></b> c",
+        "<code>**x**</code> <a href=\"https://example.com/a_b_c\">a *b* c</a>",
+        "<a href=\"https://example.com/a_b_c\">https://example.com/a_b_c</a> x",
+        "<ul><li>one<ul><li><b>two</b></li></ul></li></ul>end",
+        "<ol start=\"3\"><li>three</li><li>four</li></ol>",
+        "<h2>T</h2>text<blockquote>q <s>r</s></blockquote>",
+        "<pre class=\"language-rust\"><code># a<br>```<br>- b</code></pre>",
+        "<table><tr><td><b>1</b></td><td>**2**</td></tr></table>",
+        "é <b>ü😀</b> ñ",
+        "<code>x</code> <b>b <code>y</code> c</b> <code>z</code>",
+    ] {
+        let draft = sent(html);
+        assert_eq!(draft.clone().into_markdown().to_html(), draft.to_html());
+    }
+}
+
+#[test]
+fn new_markdown_joins_the_formatting_around_it() {
+    let mut draft = sent("<b>big</b> x");
+    let edited = "big _new_ [l](https://example.com) x";
+    draft.apply_edit(edited, edited.len() - 2, None);
+    let html = draft.into_markdown().to_html();
+    assert!(html.starts_with("<p><b>big"), "{html}");
+    assert!(html.contains("<i>new</i>"), "{html}");
+    assert!(html.contains("<a href=\"https://example.com\">"), "{html}");
+    assert!(!html.contains('_') && !html.contains('['), "{html}");
+}
+
+#[test]
+fn a_format_around_hidden_parts_keeps_its_place() {
+    let mut draft = Draft::plain("é **a code b** z");
+    let code = draft.text().find("code").unwrap();
+    draft.toggle(code..code + 4, MarkKind::Code);
+    let end = draft.text().len();
+    draft.toggle(end - 1..end, MarkKind::Strike);
+    assert_eq!(
+        draft.into_markdown().to_html(),
+        "<p>é <b>a <code>code</code> b</b> <s>z</s></p>"
+    );
+}
+
+#[test]
+fn hidden_parts_shorter_than_their_placeholder_keep_the_rest_in_place() {
+    let mut draft = Draft::plain("x **b** y *é* z");
+    draft.toggle(0..1, MarkKind::Code);
+    let at = draft.text().find('y').unwrap();
+    draft.toggle(at..at + 1, MarkKind::Code);
+    let end = draft.text().len();
+    draft.toggle(end - 1..end, MarkKind::Strike);
+    assert_eq!(
+        draft.into_markdown().to_html(),
+        "<p><code>x</code> <b>b</b> <code>y</code> <i>é</i> <s>z</s></p>"
+    );
+}
+
+#[test]
+fn a_link_made_while_typing_does_not_hide_a_markdown_link() {
+    let mut draft = Draft::plain("[site](https://example.com) x");
+    assert!(draft.autolink_typed("[site](https://example.com) ".len()));
+    assert_eq!(
+        draft.into_markdown().to_html(),
+        "<p><a href=\"https://example.com\">site</a> x</p>"
+    );
+}
+
+#[test]
+fn only_a_closed_fence_becomes_a_code_block() {
+    let open = Draft::plain("a\n```\n**b**").into_markdown();
+    assert_eq!(open.to_html(), "<p>a</p><p>```</p><p><b>b</b></p>");
+    let closed = Draft::plain("```rust\nx\n```\nb\n```\nc").into_markdown();
+    assert_eq!(closed.plain_text(), "x\nb\n```\nc");
+    assert!(matches!(closed.lines()[0], LineKind::Code(_)));
+    let nothing = Draft::plain("```\n```").into_markdown();
+    assert_eq!(nothing.text(), "```\n```");
+}
+
+#[test]
+fn a_typed_fence_closes_only_the_end_of_a_block() {
+    let block = |code: &str| sent(&format!("<pre><code>{code}</code></pre>"));
+    let mut draft = block("a<br>```");
+    let end = draft.text().len();
+    let cursor = draft.close_typed_fence(end).unwrap();
+    assert_eq!(cursor, draft.text().len());
+    assert_eq!(draft.lines().last(), Some(&LineKind::Text));
+    assert_eq!(draft.plain_text(), "a\n");
+    for code in ["```", "a```", "a<br>````"] {
+        let mut draft = block(code);
+        let end = draft.text().len();
+        assert_eq!(draft.close_typed_fence(end), None, "{code}");
+    }
+    let mut middle = block("a<br>```<br>b");
+    let at = middle.text().find("```").unwrap() + 3;
+    assert_eq!(middle.close_typed_fence(at), None);
+}
+
+#[test]
+fn an_image_stays_out_of_markdown_tables_and_code_blocks() {
+    for text in ["| a |\n|---|\n| \u{FFFC} |", "```\n\u{FFFC}\n```"] {
+        let draft = Draft::plain(text).into_markdown();
+        assert_eq!(draft.text(), text);
+    }
+}
+
+#[test]
+fn a_mention_keeps_its_place_next_to_new_formatting() {
+    let convert = |text: &str| {
+        let at = text.rfind("@Ada").unwrap();
+        let mention = (crate::MentionInput::user("u1", "Ada"), at..at + 4);
+        Draft::plain(text)
+            .markdown_with_mentions(&[mention], Some(0..text.len()))
+            .map(|(draft, inputs)| crate::apply_mentions(&draft.to_html(), &inputs).0)
+    };
+    let at = "<at id=\"0\">Ada</at>";
+    assert_eq!(
+        convert("**x** @Ada").unwrap(),
+        format!("<p><b>x</b> {at}</p>")
+    );
+    assert_eq!(convert("**@Ada**").unwrap(), format!("<p><b>{at}</b></p>"));
+    assert_eq!(
+        convert("`@Ada` and @Ada").unwrap(),
+        format!("<p><code>@Ada</code> and {at}</p>")
+    );
+    assert_eq!(
+        convert("- a\n- @Ada").unwrap(),
+        format!("<ul><li>a</li><li>{at}</li></ul>")
+    );
+    // Code cannot hold a mention: the message goes out as it was typed.
+    assert_eq!(convert("**x** `@Ada`"), None);
+    // A block that cannot hold one stays text.
+    assert_eq!(
+        convert("```\n@Ada\n```").unwrap(),
+        format!("<p>```</p><p>{at}</p><p>```</p>")
+    );
+}
+
+#[test]
+fn an_image_behind_a_url_stays_out_of_the_link() {
+    let html = Draft::plain("**a** https://example.com/x\u{FFFC} b")
+        .into_markdown()
+        .to_html();
+    assert!(html.starts_with("<p><b>a</b> "), "{html}");
+    assert_eq!(html.matches('\u{FFFC}').count(), 1, "{html}");
+}
+
+/// The lines of `html` as paragraphs, blocks as they are.
+fn paragraphs(html: &str) -> String {
+    if html.starts_with("<p>") || html.starts_with("<ul>") {
+        return html.to_owned();
+    }
+    html.split("<br>")
+        .map(|line| format!("<p>{line}</p>"))
+        .collect()
+}
+
+/// `before` as it was sent, with its text edited to `after`.
+fn resent(before: &str, after: &str) -> String {
+    let mut draft = sent(before);
+    let old = draft.text().to_owned();
+    draft.apply_edit(after, after.len(), None);
+    let typed = (old != after).then(|| {
+        let (start, _, end) = changed_span(&old, after);
+        start..end
+    });
+    let (draft, _) = draft.markdown_with_mentions(&[], typed).unwrap();
+    draft.to_html()
+}
+
+#[test]
+fn an_edit_leaves_literal_markers_it_did_not_touch() {
+    for (before, after, html) in [
+        ("**a** b", "**a** b", "**a** b"),
+        ("**a** b", "**a** b _c_", "**a** b <i>c</i>"),
+        (
+            "<b>x **a** y</b>",
+            "x **a** y _c_",
+            "<b>x **a** y <i>c</i></b>",
+        ),
+        ("<b>x y</b>", "x _c_ y", "<b>x <i>c</i> y</b>"),
+        ("`a` b", "`a` b `c`", "`a` b <code>c</code>"),
+        ("**a b**", "**a _c_ b**", "**a <i>c</i> b**"),
+        (
+            "- a<br># b",
+            "- a\n# b\n- c",
+            "<p>- a</p><p># b</p><ul><li>c</li></ul>",
+        ),
+        ("```<br>a<br>```", "```\na\n```\nb", "```<br>a<br>```<br>b"),
+        ("| a |<br>|---|", "| a |\n|---|\nb", "| a |<br>|---|<br>b"),
+    ] {
+        assert_eq!(
+            resent(before, after),
+            paragraphs(html),
+            "{before} -> {after}"
+        );
+    }
+}
+
+#[test]
+fn an_edit_can_complete_markdown_that_was_sent_broken() {
+    for (before, after, html) in [
+        ("**a* b", "**a** b", "<b>a</b> b"),
+        ("a** b", "**a** b", "<b>a</b> b"),
+        (
+            "[a](https://b.c",
+            "[a](https://b.c)",
+            "<a href=\"https://b.c\">a</a>",
+        ),
+        ("** a**", "**a**", "<b>a</b>"),
+        ("a", "- a", "<ul><li>a</li></ul>"),
+    ] {
+        assert_eq!(
+            resent(before, after),
+            paragraphs(html),
+            "{before} -> {after}"
+        );
+    }
+    assert!(resent("```<br>a", "```\na\n```").contains("<code>a</code>"));
+}
+
+#[test]
+fn an_oversized_markdown_table_stays_text() {
+    let cells = "|a".repeat(4_000);
+    let text = format!(
+        "{cells}|\n{}|\n{}",
+        "|---".repeat(4_000),
+        "|b|\n".repeat(4_000)
+    );
+    for draft in [
+        Draft::plain(&text).into_markdown(),
+        Draft::from_markdown(&text),
+    ] {
+        assert!(!draft.lines().iter().any(LineKind::is_table));
+        assert!(draft.text().ends_with("|b|\n"));
+    }
 }

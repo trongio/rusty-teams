@@ -8,7 +8,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use super::RealtimeConfig;
 use super::callback::{CallbackReply, TrouterCallback, decode_callback, reply_expression};
-use super::event::{RealtimeEvent, StatusEvent, StatusKind, decode_payload};
+use super::event::{RealtimeEvent, StatusEvent, StatusKind, decode_payload_for};
 use super::host::ic3_scope;
 
 pub(super) const DEFAULT_GLOBAL_NAME: &str = "__chatsvcTrouter";
@@ -18,7 +18,7 @@ const WORKER_TEMPLATE: &str = include_str!("../../assets/trouter.js");
 const PERSONAL_TOKEN_SCRIPT: &str = include_str!("../../assets/personal_cookie_fetch.js");
 const FORWARD_CALLBACKS_OFF: &str = "const FORWARD_CALLBACKS = false;";
 const REGISTRATION_OFF: &str = "const RINGABLE = false;";
-const WORK_REGISTRAR: &str = "'https://teams.cloud.microsoft/registrar/prod/V2/registrations'";
+const WORK_REGISTRAR: &str = "location.origin + '/registrar/prod/V2/registrations'";
 const PERSONAL_REGISTRAR: &str = "'https://teams.microsoft.com/registrar/prod/v2/registrations'";
 const BEARER_HEADER: &str = "Authorization: 'Bearer ' + state.token";
 const SKYPE_HEADER: &str = "'X-Skypetoken': state.token";
@@ -26,28 +26,11 @@ const WORK_CALLING_REGISTRATION: &str =
     "{appId: 'SkypeSpacesWeb', templateKey: 'SkypeSpacesWeb_2.6'}";
 const PERSONAL_CALLING_REGISTRATION: &str =
     "{appId: 'SkypeSpacesWeb', templateKey: 'TFLSkypeSpacesWeb_2.0'}";
-const WORK_MESSAGE_REGISTRATION: &str =
-    "{appId: 'TeamsCDLWebWorker', templateKey: 'TeamsCDLWebWorker_2.6'}";
-/// With the calling template, or without the product context, the service accepts the endpoint but
-/// sends it no message events (seen live).
-const PERSONAL_MESSAGE_REGISTRATION: &str =
-    "{appId: 'TeamsCDLWebWorker', templateKey: 'TeamsCDLWebWorker_2.7'}";
-/// A personal message event carries the whole message, so it shows before the sync fetches it.
-const WITHOUT_MESSAGES: &str = "const WITH_MESSAGES = false;";
-const WITH_MESSAGES: &str = "const WITH_MESSAGES = true;";
-const NO_PRODUCT_CONTEXT: &str = "const PRODUCT_CONTEXT = null;";
-const PERSONAL_PRODUCT_CONTEXT: &str = "const PRODUCT_CONTEXT = 'TFL';";
+const REGISTRATION_CHOICE: &str = "RINGABLE ? CALLING_REGISTRATION : WORKER_REGISTRATION";
 const WORK_UA: &str = "ua: 'TeamsCDL'";
 const PERSONAL_UA: &str = "ua: 'SkypeSpaces'";
 const WORK_PLATFORM: &str = "platform: 'chrome'";
-const NO_RING_CONTEXT: &str = "{context: '', path: state.surl";
-/// Teams Free sends call rings only to endpoints of this context (`pnhContext` of its web client).
-const PERSONAL_RING_CONTEXT: &str = "{context: 'TFL', path: state.surl";
-const PERSONAL_RINGS_OFF: &str = "const PERSONAL_RINGS = false;";
-const WORK_UI_VERSION: &str = "const UI_VERSION = '1415/26091712213';";
-/// The service accepts an endpoint with an older version or another platform than the web
-/// client's, but then sends it no rings from other people (seen live).
-const PERSONAL_UI_VERSION: &str = "const UI_VERSION = '1415/26121018742';";
+const PERSONAL_PLATFORM: &str = "platform: 'edgeChromium'";
 const STOP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The page worker with this instance's names baked in.
@@ -81,18 +64,9 @@ impl PageScript {
                 .replace(WORK_REGISTRAR, PERSONAL_REGISTRAR)
                 .replace(BEARER_HEADER, SKYPE_HEADER)
                 .replace(WORK_CALLING_REGISTRATION, PERSONAL_CALLING_REGISTRATION)
-                .replace(WORK_MESSAGE_REGISTRATION, PERSONAL_MESSAGE_REGISTRATION)
-                .replace(WORK_UI_VERSION, PERSONAL_UI_VERSION)
-                .replace(WORK_UA, PERSONAL_UA);
-            worker_source = if config.ringable {
-                worker_source
-                    .replace(NO_RING_CONTEXT, PERSONAL_RING_CONTEXT)
-                    .replace(PERSONAL_RINGS_OFF, "const PERSONAL_RINGS = true;")
-            } else {
-                worker_source
-                    .replace(NO_PRODUCT_CONTEXT, PERSONAL_PRODUCT_CONTEXT)
-                    .replace(WITHOUT_MESSAGES, WITH_MESSAGES)
-            };
+                .replace(REGISTRATION_CHOICE, "CALLING_REGISTRATION")
+                .replace(WORK_UA, PERSONAL_UA)
+                .replace(WORK_PLATFORM, PERSONAL_PLATFORM);
         }
         PageScript {
             global_name: names.global.clone(),
@@ -103,7 +77,7 @@ impl PageScript {
 
     fn ensure_body(&self) -> String {
         format!(
-            "{}\nreturn window.{}.ensure({{token, host: args.host, activity: args.activity}});",
+            "{}\nreturn window.{}.ensure({{token, host: args.host, registrar: args.registrar, activity: args.activity}});",
             self.worker_source, self.global_name
         )
     }
@@ -144,6 +118,13 @@ impl PageScript {
         )
     }
 
+    fn confirm_alive_expression(&self) -> String {
+        format!(
+            "window.{name} ? window.{name}.confirmAlive() : null",
+            name = self.global_name
+        )
+    }
+
     fn stop_expression(&self) -> String {
         format!(
             "window.{name} ? window.{name}.stop() : null",
@@ -159,9 +140,10 @@ pub(super) struct CallbackPipes {
 
 pub(super) struct Attached {
     control: TabControl,
-    events: TabEvents,
+    events: Option<TabEvents>,
     script_identifier: String,
     stop_expression: String,
+    cleaned: bool,
 }
 
 pub(super) async fn attach(
@@ -175,24 +157,83 @@ pub(super) async fn attach(
     let script_identifier = control.inject_script(&script.worker_source).await?;
     Ok(Attached {
         control,
-        events,
+        events: Some(events),
         script_identifier,
         stop_expression: script.stop_expression(),
+        cleaned: false,
     })
 }
 
 impl Attached {
-    pub(super) async fn shutdown(self) {
-        let _ = tokio::time::timeout(
-            STOP_STEP_TIMEOUT,
-            self.control.evaluate(&self.stop_expression),
-        )
-        .await;
-        let _ = tokio::time::timeout(
-            STOP_STEP_TIMEOUT,
-            self.control.remove_injected_script(&self.script_identifier),
-        )
-        .await;
+    pub(super) async fn shutdown(mut self) {
+        self.cleaned = true;
+        let control = self.control.clone();
+        let events = self.events.take();
+        let stop_expression = self.stop_expression.clone();
+        let script_identifier = self.script_identifier.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(STOP_STEP_TIMEOUT, control.evaluate(&stop_expression)).await;
+            let _ = tokio::time::timeout(
+                STOP_STEP_TIMEOUT,
+                control.remove_injected_script(&script_identifier),
+            )
+            .await;
+            drop(events);
+            let _ = done_tx.send(());
+        });
+        track_pending_cleanup(task);
+        let _ = done_rx.await;
+    }
+}
+
+static PENDING_CLEANUPS: std::sync::LazyLock<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Registers a cleanup task (from `Attached::drop` or a dropped page-runner `Realtime`) so
+/// `wait_pending_cleanup()` can await it before a replacement attaches to the same page global.
+pub(super) fn track_pending_cleanup(handle: tokio::task::JoinHandle<()>) {
+    let mut guard = PENDING_CLEANUPS.lock().expect("pending cleanups lock");
+    guard.retain(|existing| !existing.is_finished());
+    guard.push(handle);
+}
+
+/// Awaits any page-runner cleanup tasks registered by dropping an `Attached` guard or an
+/// unstopped page-runner `Realtime`.
+pub async fn wait_pending_cleanup() {
+    let pending: Vec<_> = {
+        let mut guard = PENDING_CLEANUPS.lock().expect("pending cleanups lock");
+        std::mem::take(&mut *guard)
+    };
+    for handle in pending {
+        let _ = handle.await;
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let control = self.control.clone();
+        let events = self.events.take();
+        let stop_expression = self.stop_expression.clone();
+        let script_identifier = self.script_identifier.clone();
+        let cleanup = handle.spawn(async move {
+            let _ =
+                tokio::time::timeout(STOP_STEP_TIMEOUT, control.evaluate(&stop_expression)).await;
+            let _ = tokio::time::timeout(
+                STOP_STEP_TIMEOUT,
+                control.remove_injected_script(&script_identifier),
+            )
+            .await;
+            drop(events);
+        });
+        track_pending_cleanup(cleanup);
     }
 }
 
@@ -207,6 +248,7 @@ pub(super) struct Runner {
     script: PageScript,
     callbacks: CallbackPipes,
     host: String,
+    registrar: String,
     output: mpsc::UnboundedSender<RealtimeEvent>,
     activity: watch::Receiver<bool>,
     resend: Arc<Notify>,
@@ -220,6 +262,7 @@ impl Runner {
         config: RealtimeConfig,
         script: PageScript,
         host: String,
+        registrar: String,
         output: mpsc::UnboundedSender<RealtimeEvent>,
         callbacks: CallbackPipes,
         activity: watch::Receiver<bool>,
@@ -231,6 +274,7 @@ impl Runner {
             script,
             callbacks,
             host,
+            registrar,
             output,
             activity,
             resend,
@@ -240,10 +284,19 @@ impl Runner {
     }
 
     pub(super) async fn ensure(&mut self) -> session::Result<Value> {
-        let args = json!({"host": self.host, "activity": activity_label(*self.activity.borrow())});
+        let args = json!({
+            "host": self.host,
+            "registrar": self.registrar,
+            "activity": activity_label(*self.activity.borrow()),
+        });
         let outcome = if self.config.app == App::Personal {
             self.session
-                .run_page_script(App::Personal, &self.script.personal_ensure_body(), &args)
+                .run_page_script(
+                    App::Personal,
+                    &self.script.personal_ensure_body(),
+                    &args,
+                    true,
+                )
                 .await
         } else {
             self.session
@@ -253,6 +306,7 @@ impl Runner {
                     &self.script.ensure_body(),
                     &args,
                     self.force_refresh,
+                    true,
                 )
                 .await
         };
@@ -323,9 +377,10 @@ impl Runner {
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tick.tick().await;
         self.ensure_and_report().await;
+        let retry_signal = self.config.retry.clone();
         loop {
             tokio::select! {
-                event = attached.events.recv() => {
+                event = attached.events.as_mut().expect("events present while driving").recv() => {
                     let Some(event) = event else { return DriveEnd::TabLost };
                     if let Some(payload) = event.binding_payload(&self.script.binding_name) {
                         self.forward_payload(payload);
@@ -335,6 +390,16 @@ impl Runner {
                     }
                 }
                 _ = tick.tick() => self.ensure_and_report().await,
+                _ = async {
+                    match &retry_signal {
+                        Some(signal) => signal.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.ensure_and_report().await;
+                    let expression = self.script.confirm_alive_expression();
+                    let _ = attached.control.evaluate(&expression).await;
+                }
                 _ = self.resend.notified() => {
                     let expression = self.script.resend_activity_expression();
                     let _ = attached.control.evaluate(&expression).await;
@@ -366,7 +431,8 @@ impl Runner {
             let _ = self.callbacks.output.send(callback);
             return;
         }
-        let Ok(event) = decode_payload(payload) else {
+        let personal = self.config.app == session::App::Personal;
+        let Ok(event) = decode_payload_for(payload, personal) else {
             return;
         };
         if let RealtimeEvent::Status(status) = &event
@@ -448,6 +514,13 @@ mod tests {
             script.resend_activity_expression(),
             "window.__chatsvcTrouter ? window.__chatsvcTrouter.resendActivity() : null"
         );
+        assert_eq!(
+            script.confirm_alive_expression(),
+            "window.__chatsvcTrouter ? window.__chatsvcTrouter.confirmAlive() : null"
+        );
+        assert!(script.worker_source.contains("PROOF_WAIT_MS = 4000"));
+        assert!(script.worker_source.contains("no_answer_to_probe"));
+        assert!(script.worker_source.contains("confirmAlive"));
     }
 
     #[test]
@@ -469,7 +542,7 @@ mod tests {
         let ensure_body = PageScript::new(&RealtimeConfig::default()).ensure_body();
         assert!(ensure_body.starts_with("(() => {"));
         assert!(ensure_body.trim_end().ends_with(
-            "window.__chatsvcTrouter.ensure({token, host: args.host, activity: args.activity});"
+            "window.__chatsvcTrouter.ensure({token, host: args.host, registrar: args.registrar, activity: args.activity});"
         ));
         assert_eq!(ensure_body.matches("const VERSION").count(), 1);
     }
@@ -510,18 +583,25 @@ mod tests {
         let script = PageScript::new(&RealtimeConfig::personal());
         assert!(script.worker_source.contains(PERSONAL_REGISTRAR));
         assert!(!script.worker_source.contains(WORK_REGISTRAR));
-        assert_eq!(script.worker_source.matches(SKYPE_HEADER).count(), 3);
+        assert_eq!(script.worker_source.matches(SKYPE_HEADER).count(), 5);
         assert!(!script.worker_source.contains(BEARER_HEADER));
         // The replacement lands inside an object literal, so the header name stays quoted.
         // Unquoted it reads `{X-Skypetoken: ...}`, which is a SyntaxError in the page.
         assert!(
             script
                 .worker_source
-                .contains("headers: {'X-Skypetoken': state.token")
+                .contains("? {'X-Skypetoken': state.token}")
         );
         assert!(!script.worker_source.contains("{X-Skypetoken"));
         assert!(!script.worker_source.contains(", X-Skypetoken"));
+        assert!(script.worker_source.contains(PERSONAL_CALLING_REGISTRATION));
+        assert!(
+            script
+                .worker_source
+                .contains("const registration = CALLING_REGISTRATION;")
+        );
         assert!(script.worker_source.contains(PERSONAL_UA));
+        assert!(script.worker_source.contains(PERSONAL_PLATFORM));
 
         let ensure = script.personal_ensure_body();
         assert!(ensure.contains("api/auth/v2.0/authz/consumer"));
@@ -536,41 +616,6 @@ mod tests {
         let work = PageScript::new(&RealtimeConfig::default());
         assert!(work.worker_source.contains(WORK_REGISTRAR));
         assert_eq!(work.worker_source.matches(BEARER_HEADER).count(), 3);
-    }
-
-    #[test]
-    fn personal_endpoints_register_like_the_web_client() {
-        let script = |ringable| {
-            PageScript::new(&RealtimeConfig {
-                ringable,
-                ..RealtimeConfig::personal()
-            })
-            .worker_source
-        };
-        let ringing = script(true);
-        for part in [
-            PERSONAL_RING_CONTEXT,
-            "const PERSONAL_RINGS = true;",
-            PERSONAL_CALLING_REGISTRATION,
-            NO_PRODUCT_CONTEXT,
-            PERSONAL_UI_VERSION,
-            WORK_PLATFORM,
-        ] {
-            assert!(ringing.contains(part), "{part}");
-        }
-        let quiet = script(false);
-        for part in [
-            REGISTRATION_OFF,
-            NO_RING_CONTEXT,
-            PERSONAL_RINGS_OFF,
-            PERSONAL_MESSAGE_REGISTRATION,
-            PERSONAL_PRODUCT_CONTEXT,
-            WITH_MESSAGES,
-            PERSONAL_UI_VERSION,
-            WORK_PLATFORM,
-        ] {
-            assert!(quiet.contains(part), "{part}");
-        }
     }
 
     #[test]
@@ -596,7 +641,7 @@ mod tests {
             assert!(
                 script
                     .worker_source
-                    .contains("RINGABLE && !PERSONAL_RINGS) ? {productContext: ''} : {}")
+                    .contains("RINGABLE ? {productContext: IS_PERSONAL ? 'TFL' : ''} : {}")
             );
         }
     }

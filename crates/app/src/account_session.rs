@@ -4,11 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use app_base::account_context::{AccountContext, TeamsContext};
 use app_base::orgs::Orgs;
-use app_base::presence_link;
 use app_base::user_activity;
 use gpui_kit::*;
+use state::presence_link;
+use state::{account_context::AccountContext, account_context::TeamsContext};
 use store::Store;
 use store::account::Account;
 use tokio::sync::mpsc;
@@ -50,15 +50,16 @@ impl AccountSession {
                     TeamsContext::Work
                 },
                 account_key: String::new(),
+                personal_account: None,
             }
         } else if arguments.personal {
-            app_base::account_context::adopt_personal(&account, "")
+            state::account_context::adopt_personal(&account, "")
         } else if arguments.endpoint.is_some() {
-            app_base::account_context::load_or_assume_work_for_external_endpoint(&account)
+            state::account_context::load_or_assume_work_for_external_endpoint(&account)
         } else {
             // A work account of an earlier version cannot sign in without its browser page, so it
             // is asked for again instead of waiting for a window that never opens.
-            app_base::account_context::load_or_detect_existing(&account)
+            state::account_context::load_or_detect_existing(&account)
                 .filter(|saved| saved.context == TeamsContext::Personal)
                 .unwrap_or_else(|| {
                     needs_email_prompt = true;
@@ -81,7 +82,8 @@ impl AccountSession {
                 .map(|path| Orgs::load(&path))
                 .unwrap_or_default()
         };
-        let start_org = orgs.active_guest().cloned();
+        // The email prompt compares the typed email with the account of the home org's cache.
+        let start_org = orgs.active_guest().cloned().filter(|_| !needs_email_prompt);
         orgs.active = None;
         let store = if arguments.demo {
             let store = Store::open_in_memory().expect("in-memory store");
@@ -122,6 +124,7 @@ impl AccountSession {
         user_input: &Arc<user_activity::UserInput>,
         #[cfg(windows)] _sign_in_title: String,
     ) {
+        user_input.set_away_after(user_activity::load_away_after(&self.store));
         if self.mode.demo || self.mode.needs_email_prompt {
             return;
         }
@@ -134,7 +137,7 @@ impl AccountSession {
             !arguments.read_only
                 && (self.mode.capabilities().work_presence
                     || self.context == TeamsContext::Personal),
-            user_activity::track(user_input.clone()),
+            user_activity::track_presence(user_input.clone()),
             self.context,
             self.presence.clone(),
         );

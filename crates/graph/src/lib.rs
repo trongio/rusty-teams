@@ -10,6 +10,7 @@ mod outgoing;
 mod page;
 mod people;
 mod profile;
+mod rooms;
 mod tabs;
 mod target;
 mod urls;
@@ -26,8 +27,9 @@ pub use files::{
 };
 pub use library::DriveEntry;
 pub use mailbox::{
-    MailboxWorkingHours, OutlookCategory, parse_master_categories, parse_working_hours,
-    working_hours_body,
+    AutomaticRepliesSetting, AutomaticRepliesStatus, ExternalAudience, MailboxDateTime,
+    MailboxSettings, MailboxWorkingHours, OutlookCategory, automatic_replies_body,
+    parse_automatic_replies, parse_master_categories, parse_working_hours, working_hours_body,
 };
 pub use models::{
     Attachment, Body, Channel, Chat, ChatViewpoint, Identity, Member, Mention, Message,
@@ -39,4 +41,5 @@ pub use outgoing::{
 };
 pub use page::Page;
 pub use profile::{OrgPerson, ProfileDetails, UserProfile};
+pub use rooms::MeetingRoom;
 pub use target::MessageTarget;

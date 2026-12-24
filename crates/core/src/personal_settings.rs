@@ -26,7 +26,7 @@ pub async fn refresh_personal_settings<T: MessageTransport>(
     let before = (
         skin_tone(store),
         default_reactions(store),
-        stored_section_settings(store),
+        stored_section_settings(store)?,
     );
     if let Some(tone) = parse_skin_tone(&properties) {
         store_account_skin_tone(store, tone)?;
@@ -36,7 +36,7 @@ pub async fn refresh_personal_settings<T: MessageTransport>(
     let after = (
         skin_tone(store),
         default_reactions(store),
-        stored_section_settings(store),
+        stored_section_settings(store)?,
     );
     Ok(before != after)
 }
@@ -58,7 +58,7 @@ pub async fn save_personal_setting<T: MessageTransport>(
         }
         PersonalSetting::Section(section, enabled) => {
             settings.set_chat_section(section, enabled).await?;
-            let mut stored = stored_section_settings(store);
+            let mut stored = stored_section_settings(store)?;
             stored.set(section, enabled);
             store_section_settings(store, &stored)
         }

@@ -25,7 +25,10 @@ pub async fn set_chat_muted(session: &Session, conversation_id: &str, muted: boo
 pub fn set_chat_muted_request(conversation_id: &str, muted: bool) -> Request {
     Request::with_body(
         Method::Put,
-        format!("{}?name=alerts", conversation_properties_url(conversation_id)),
+        format!(
+            "{}?name=alerts",
+            conversation_properties_url(conversation_id)
+        ),
         alerts_body(!muted),
     )
 }

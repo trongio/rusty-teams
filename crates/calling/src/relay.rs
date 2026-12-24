@@ -88,7 +88,11 @@ pub async fn fetch_relay_grant(session: &Session) -> Result<RelayGrant> {
             response.status
         )));
     }
-    let answer: TokensAnswer = serde_json::from_value(response.body)
+    parse_relay_grant(response.body)
+}
+
+fn parse_relay_grant(body: serde_json::Value) -> Result<RelayGrant> {
+    let answer: TokensAnswer = serde_json::from_value(body)
         .map_err(|error| Error::Signaling(format!("trap/tokens answer: {error}")))?;
     let credentials = answer
         .tokens

@@ -21,6 +21,9 @@ const PERSONAL_FETCH_HOSTS: &[HostRule] = &[
     HostRule::Exact("noam.presence.teams.live.com"),
     HostRule::Exact("emea.presence.teams.live.com"),
     HostRule::Exact("apac.presence.teams.live.com"),
+    HostRule::Exact("api.flightproxy.skype.com"),
+    HostRule::Exact("edge.skype.com"),
+    HostRule::Exact("go.trouter.skype.com"),
 ];
 
 pub(super) const PERSONAL_COOKIE_FETCH: &str =
@@ -46,10 +49,14 @@ pub(super) async fn personal_fetch_allowing(
     if let Some(client) = session.personal_client() {
         return Ok(client.fetch(args, extra).await);
     }
-    session
-        .run_page_script_allowing(App::Personal, PERSONAL_COOKIE_FETCH, args, extra)
-        .await
-        .map_err(|error| Error::UnexpectedAnswer(error.to_string()))
+    let has_write = args.get("upload").is_some_and(|upload| !upload.is_null())
+        || args["method"]
+            .as_str()
+            .is_some_and(|method| method != "GET");
+    let answer = session
+        .run_page_script_allowing(App::Personal, PERSONAL_COOKIE_FETCH, args, extra, has_write)
+        .await?;
+    Ok(answer)
 }
 
 pub struct PersonalCookieTransport {

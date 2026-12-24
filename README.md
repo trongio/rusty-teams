@@ -98,7 +98,8 @@ This list comes from the original project. Some of it depends on a work or schoo
 **Agents (MCP)**
 
 - Local MCP server, off by default (Settings > MCP)
-- Agents read the chats you allow and propose replies or reactions. You send them, agents never do.
+- Choose which chats and channels agents can read. With write access, they can also send messages, edit or delete your messages, and add or remove your reactions.
+- You review each change by default. You can [skip review temporarily in one chat](docs/agent-actions.md#message-permissions).
 - One-click setup for Claude Code, Codex CLI, Copilot CLI, VS Code and Cursor
 - Hand a message to a coding-agent CLI from the message toolbar
 
@@ -184,6 +185,8 @@ Google Calendar refresh tokens use the OS keyring, keyed by account id; access t
 | Write | Sends, edits and reactions go out through Graph or the chat service, then the cache updates |
 | Search | Local FTS5 index over cached messages |
 
+The SQLite cache migrates forward only. A newer build can raise its schema version (for example schema 44 adds section icons) and an older build then refuses that database with a schema-too-new error. To go back to an older build, keep using the newer build for that data folder, or restore a copy of `cache.sqlite3` (with its `-wal` and `-shm` files, if present) taken before the newer build started; deleting the database also starts signed out and loses local-only cached state.
+
 </details>
 
 <details>
@@ -191,11 +194,27 @@ Google Calendar refresh tokens use the OS keyring, keyed by account id; access t
 
 | Crate | Job |
 |---|---|
-| `app` | GPUI desktop app, binary `teams` |
+| `app` | Binary `teams`: main window, sign-in, loaded orgs, quitting |
+| `app-agents-state` | Agent runs, MCP server state, proposals, activity center |
 | `app-state` | Session the window reads and writes: chats, rows, call actions |
 | `app-call-model` | Call window state: tiles, roster, stage, captions |
-| `app-ui-kit` | Shared widgets: message text, layout, settings controls |
-| `app-base` | Theme, formatting, diagnostics, images, updater |
+| `app-conversation` | The open chat or channel: messages, posts, reactions, proposals |
+| `app-composer` | Message composer, toolbars, attachments |
+| `app-call` | Call and meeting windows, pre-join, calls page |
+| `app-calendar` | Calendar views, event dialog, meeting proposals |
+| `app-calendar-state` | Calendar grid, preferences, accounts, changes to events |
+| `app-sidebar` | Rail, chat and channel list, activity panel, status menu |
+| `app-notify` | Notification center, toasts and call cards |
+| `app-settings` | Settings dialog |
+| `app-agents` | Agents panel, start dialog and settings |
+| `app-people` | Profile card, switcher, new chat, chat and channel menus |
+| `app-viewers` | Image, video and text viewer, Mermaid diagrams |
+| `app-cards` | Adaptive cards and task dialogs |
+| `app-widgets` | Shared views that read the app state: avatar, title bar, shortcuts |
+| `app-ui-kit` | Theme, emoji, message text, layout, plain widgets |
+| `app-desktop` | Tray, badge, toasts, sounds, one running instance |
+| `app-demo` | Sample content of the demo |
+| `app-base` | Languages, formatting, diagnostics, downloads, updater |
 | `agents` | Local coding-agent CLIs: profiles, actions, running a prompt |
 | `core` | Sync engine, draft model, people ranking, cards |
 | `store` | SQLite cache, migrations, search, image file cache |

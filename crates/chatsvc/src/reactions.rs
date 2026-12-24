@@ -54,6 +54,12 @@ fn split_tone(glyph: &str) -> (String, Option<u32>) {
 }
 
 /// Teams sends a toned reaction as `{diverse id}-tone{n}`, so 👍🏼 is `yes-tone2`, not `like`.
+/// Whether Teams offers skin tones for the emoji `key`: a person, drawn as that glyph, never a
+/// picture that only borrows it.
+pub fn is_diverse_emoji(key: &str) -> bool {
+    diverse_ids().contains(key)
+}
+
 pub fn reaction_key(glyph: &str) -> Option<String> {
     if custom_emoji(glyph).is_some() {
         return Some(glyph.to_owned());
@@ -67,6 +73,15 @@ pub fn reaction_key(glyph: &str) -> Option<String> {
             .map(|key| format!("{key}{TONE_MARKER}{tone}"))
             .or_else(|| keys.first().map(|key| key.to_string())),
         None => keys.first().map(|key| key.to_string()),
+    }
+}
+
+/// The keys to try in turn: Teams has two emoji for some glyphs (⌛ is `holdon` and
+/// `231b_hourglassdone`) and may take only one of them as a reaction.
+pub fn reaction_keys_to_send(glyph: &str) -> Vec<String> {
+    match split_tone(glyph).1 {
+        Some(_) => reaction_key(glyph).into_iter().collect(),
+        None => reaction_keys(glyph),
     }
 }
 

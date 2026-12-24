@@ -5,18 +5,12 @@ use super::AppShell;
 use crate::app_state::AppState;
 use crate::chat_list_width::ChatListWidth;
 use crate::theme;
+use crate::views::app_hooks::LiveChatListWidth;
 
 pub const CHAT_LIST_HANDLE_TAG: &str = "shell/islands/chat-list-handle";
 const HANDLE: &str = "chat-list-handle";
 
 struct ChatListResize;
-
-/// The width while the edge is dragged, for the views that wrap text to it. The app state only
-/// gets it on release.
-#[derive(Default)]
-pub(crate) struct LiveChatListWidth(pub(crate) Option<ChatListWidth>);
-
-impl Global for LiveChatListWidth {}
 
 /// A drag of the list edge in progress.
 #[derive(Clone, Copy)]
@@ -80,7 +74,8 @@ impl AppShell {
                     }
                     let pointer = f32::from(event.event.position.x - event.bounds.left());
                     let window_width = f32::from(window.viewport_size().width);
-                    let width = pointer - this.state.read(cx).rail_width(window_width) - ISLAND_GAP / 2.;
+                    let width =
+                        pointer - this.state.read(cx).rail_width(window_width) - ISLAND_GAP / 2.;
                     let start = this
                         .list_drag
                         .map_or(this.state.read(cx).chat_list_width, |drag| drag.start);
