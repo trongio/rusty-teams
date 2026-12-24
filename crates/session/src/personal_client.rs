@@ -661,6 +661,9 @@ impl PersonalClient {
         } else if wants_length {
             request = request.header("Content-Length", "0");
         }
+        if let Some(cookies) = self.cookies_for(url, mode) {
+            request = request.header("Cookie", cookies);
+        }
         let binary = args.get("binary").and_then(Value::as_bool) == Some(true);
         self.answer(url, request, binary, redirects).await
     }
@@ -668,26 +671,15 @@ impl PersonalClient {
     async fn answer(
         &self,
         url: &str,
-        mut request: reqwest::RequestBuilder,
+        request: reqwest::RequestBuilder,
         binary: bool,
         redirects: bool,
     ) -> Value {
-        let own_host = url::Url::parse(url).is_ok_and(|url| url.host_str() == Some(ORIGIN_HOST));
-        if own_host {
-            let cookies = self.cookies.lock().expect("cookies");
-            if !cookies.is_empty() {
-                let line: Vec<String> = cookies
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value}"))
-                    .collect();
-                request = request.header("Cookie", line.join("; "));
-            }
-        }
         let mut response = match request.send().await {
             Ok(response) => response,
             Err(error) => return refusal(0, &error.without_url().to_string()),
         };
-        if own_host {
+        if url == IMAGE_AUTH_URL {
             self.keep_cookies(&response);
         }
         if response.status().is_redirection() {
@@ -727,6 +719,21 @@ impl PersonalClient {
                 .map_err(|error| error.without_url().to_string())?;
         }
         Err("too_many_redirects".into())
+    }
+
+    /// Only pictures sign in by cookie. The chat service trusts a `skypetoken` cookie over the
+    /// token in the header: with an outdated one it refuses every request (error 911).
+    fn cookies_for(&self, url: &str, mode: &str) -> Option<String> {
+        let own_host = url::Url::parse(url).is_ok_and(|url| url.host_str() == Some(ORIGIN_HOST));
+        let cookies = self.cookies.lock().expect("cookies");
+        if mode != "cookie" || !own_host || cookies.is_empty() {
+            return None;
+        }
+        let pairs: Vec<String> = cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        Some(pairs.join("; "))
     }
 
     fn keep_cookies(&self, response: &reqwest::Response) {
@@ -935,6 +942,27 @@ mod tests {
             String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase()
         });
         (address, seen)
+    }
+
+    #[test]
+    fn only_picture_requests_carry_the_cookies() {
+        let client = client();
+        client
+            .cookies
+            .lock()
+            .unwrap()
+            .insert("skypetoken".to_owned(), "outdated".to_owned());
+        let chat = "https://teams.live.com/api/chatsvc/consumer/v1/x";
+        let picture = "https://teams.live.com/api/mt/beta/users/x/profilepicturev2";
+        assert_eq!(client.cookies_for(chat, ""), None);
+        assert_eq!(
+            client.cookies_for(picture, "cookie").as_deref(),
+            Some("skypetoken=outdated")
+        );
+        assert_eq!(
+            client.cookies_for("https://other.example/x", "cookie"),
+            None
+        );
     }
 
     #[tokio::test]
